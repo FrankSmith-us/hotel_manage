@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it, mock } from 'node:test';
 import { setDb, closeDb, getDb } from '../db';
 import { initSchema } from '../db/init';
 import { seedDatabase } from '../db/seed';
 import { SqliteAdapter } from '../db/sqliteAdapter';
 import { createApp } from '../src/app';
 import { currentYearMonth, getMondayOfCurrentWeek, nowIso, todayStr } from '../src/utils/numbers';
+
+// Seed data is generated relative to "today" (current-month overtime, locked previous-month payroll),
+// while some cases use hardcoded months. Pin the clock so results don't depend on the real date.
+mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-27T12:00:00+08:00') });
 
 let server: http.Server;
 let baseUrl = '';
