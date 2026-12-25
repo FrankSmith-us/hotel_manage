@@ -64,10 +64,11 @@ interface Stock {
   id: number;
   quantity: number;
   version_no: number;
+  minimum_qty: number;
 }
 async function stock({ db, hotel }: Context, item: number) {
   const row = await db.queryOne<Stock>(
-    `SELECT id, quantity, version_no FROM stock_items WHERE id = ? AND hotel_id = ?${db.forUpdateSuffix()}`,
+    `SELECT id, quantity, version_no, minimum_qty FROM stock_items WHERE id = ? AND hotel_id = ?${db.forUpdateSuffix()}`,
     [item, hotel]
   );
   if (!row) throw new AppError(404, '门店物资不存在');
@@ -100,7 +101,7 @@ const createItem = z.object({
 const movement = z.object({
   item: id,
   version: z.number().int().nonnegative(),
-  type: z.enum(['ISSUE', 'RETURN', 'COUNT', 'LOSS']),
+  type: z.enum(['ISSUE', 'RETURN', 'COUNT', 'LOSS', 'MINIMUM']),
   quantity: qty,
   note,
 });
@@ -244,6 +245,7 @@ interface CaseRow {
   inspection_id: number | null;
   due_date: string;
   checklist_json: string;
+  linked_no: string;
   source_no: string;
 }
 async function createCase(c: Context, data: z.infer<typeof ticket> | z.infer<typeof inspection>, source?: number) {
@@ -397,6 +399,25 @@ async function mutate(c: Context, path: string, body: unknown) {
       const data = movement.parse(body);
       const item = await stock(c, data.item);
       check(item.version_no === data.version, '库存已发生变化，请刷新');
+      if (data.type === 'MINIMUM') {
+        check(data.quantity !== item.minimum_qty, '预警下限未变化');
+        await c.db.execute('UPDATE stock_items SET minimum_qty = ? WHERE id = ?', [data.quantity, item.id]);
+        await move(
+          c,
+          item,
+          0,
+          data.type,
+          ('预警下限 ' + item.minimum_qty + ' → ' + data.quantity + ' · ' + data.note).slice(0, 500)
+        );
+        return item.id;
+      }
+      if (data.type === 'RETURN') {
+        const ledger = await c.db.queryOne<{ remaining: number }>(
+          "SELECT -COALESCE(SUM(delta_qty), 0) AS remaining FROM stock_movements WHERE item_id = ? AND movement_type IN ('ISSUE', 'RETURN')",
+          [item.id]
+        );
+        check(data.quantity <= Number(ledger?.remaining ?? 0), '退回数量超过本物资尚未退回的普通领用量');
+      }
       if (data.type !== 'COUNT' && !data.quantity) throw new AppError(400, '数量必须大于零');
       const delta =
         data.type === 'COUNT'
@@ -535,6 +556,7 @@ router.get(
       cases: cases.map((f) => ({
         ...f,
         checks: JSON.parse(f.checklist_json),
+        canOpenRepair: visible.has(f.linked_no),
         source_no: visible.has(String(f.source_no)) ? f.source_no : null,
       })),
       history: history.filter((h) => visible.has(h.reference_no)),

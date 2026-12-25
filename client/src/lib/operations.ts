@@ -59,6 +59,7 @@ export interface Ticket {
   created_at: string;
   status: string;
   repair_cost: number;
+  canOpenRepair: boolean;
   linked_no: string;
   linked_status: string;
   source_no: string;
@@ -111,6 +112,7 @@ export const actions = {
   ISSUE: '领用出库',
   RETURN: '退回入库',
   LOSS: '登记损耗',
+  MINIMUM: '调整预警',
   COUNT: '库存盘点',
   INSPECT: '登记巡检',
   REPORT: '发起报修',
@@ -149,6 +151,7 @@ export const labels: Record<string, string> = {
   OPENING: '期初',
   RECEIPT: '采购入库',
   REPAIR: '维修领料',
+  MINIMUM: '预警调整',
   COUNT: '盘点',
   LOSS: '损耗',
   RETURN: '退回',

@@ -148,7 +148,7 @@ function Board({ mode, hotel, initial }: { mode: Mode; hotel: number; initial: s
         ['物资种类', items.length],
         ['库存预警', low.length],
         ['库存为零', items.filter((i) => !i.quantity).length],
-        ['今日变动', movements.filter((m) => m.created_at.startsWith(today)).length],
+        ['今日变动', movements.filter((m) => m.movement_type !== 'MINIMUM' && m.created_at.startsWith(today)).length],
       ]
     : buying
       ? [
@@ -332,7 +332,7 @@ function Board({ mode, hotel, initial }: { mode: Mode; hotel: number; initial: s
                   <td>
                     <div className="flex gap-2">
                       {manager &&
-                        (['ISSUE', 'RETURN', 'COUNT', 'LOSS'] as const).map((k) => (
+                        (['ISSUE', 'RETURN', 'COUNT', 'LOSS', 'MINIMUM'] as const).map((k) => (
                           <span key={k}>{button(k, { item: i })}</span>
                         ))}
                       <button
@@ -468,7 +468,10 @@ function Board({ mode, hotel, initial }: { mode: Mode; hotel: number; initial: s
                       {!audit && <> · 维修费用 {formatMoney(c.repair_cost)}</>}
                     </div>
                   )}
-                  {c.linked_no && (
+                  {c.linked_no && !c.canOpenRepair && (
+                    <span className="text-sm">关联维修 · {labels[c.linked_status]}</span>
+                  )}
+                  {c.linked_no && c.canOpenRepair && (
                     <Link
                       className="text-sm text-brand-700 underline"
                       to={'/repairs?hotel=' + hotel + '&q=' + c.linked_no}
@@ -513,8 +516,10 @@ function Board({ mode, hotel, initial }: { mode: Mode; hotel: number; initial: s
           close={() => setDialog(undefined)}
           saved={() => {
             setDialog(undefined);
-            setFilter('全部');
-            setQuery('');
+            if (!dialog.item) {
+              setFilter('全部');
+              setQuery('');
+            }
             setData(undefined);
             setRefresh((n) => n + 1);
           }}

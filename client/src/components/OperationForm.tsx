@@ -31,6 +31,17 @@ export function OperationForm({ dialog: { action, order, item, ticket }, data, h
     templates.客房.map((label) => ({ label, pass: null }))
   );
   const failed = checks.some((c) => c.pass === false);
+  const returnable =
+    action === 'RETURN'
+      ? Math.max(
+          0,
+          data.movements.reduce(
+            (n, m) =>
+              m.item_id === item?.id && ['ISSUE', 'RETURN'].includes(m.movement_type) ? n - m.delta_qty : n,
+            0
+          )
+        )
+      : 0;
   const total = lines.reduce((sum, l) => sum + Number(l.quantity) * Math.round(Number(l.price) * 100), 0) / 100;
   const receiving = order?.lines.filter((l) => l.received < l.quantity) || [];
   const stockOptions = data.items.map((i) => (
@@ -206,15 +217,35 @@ export function OperationForm({ dialog: { action, order, item, ticket }, data, h
             {input('电话（选填）', 'contact_phone', { required: false, maxLength: 32 })}
           </div>
         )}
-        {item && (
-          <>
-            {input(action === 'COUNT' ? '实盘总数量（保存后更新库存）' : '数量', 'quantity', {
-              type: 'number',
-              min: action === 'COUNT' ? 0 : 1,
-              max: ['ISSUE', 'LOSS'].includes(action) ? item.quantity : 1000000,
-            })}
-            {text(action === 'ISSUE' ? '领用人及用途' : '经办说明')}
-          </>
+        {item && action === 'RETURN' && !returnable ? (
+          <p role="status">该物资没有可退回的普通领用记录。维修领料单独核算。</p>
+        ) : (
+          item && (
+            <>
+              {input(
+                action === 'MINIMUM'
+                  ? '新预警下限'
+                  : action === 'RETURN'
+                    ? '退回数量（最多 ' + returnable + item.unit + '）'
+                    : action === 'COUNT'
+                      ? '实盘总数量（保存后更新库存）'
+                      : '数量',
+                'quantity',
+                {
+                  type: 'number',
+                  defaultValue: action === 'MINIMUM' ? item.minimum_qty : undefined,
+                  min: ['MINIMUM', 'COUNT'].includes(action) ? 0 : 1,
+                  max:
+                    action === 'RETURN'
+                      ? Math.min(returnable, 1000000)
+                      : ['ISSUE', 'LOSS'].includes(action)
+                        ? item.quantity
+                        : 1000000,
+                }
+              )}
+              {text(action === 'ISSUE' ? '领用人及用途' : '经办说明')}
+            </>
+          )
         )}
         {action === 'ORDER' && (
           <>
@@ -487,7 +518,10 @@ export function OperationForm({ dialog: { action, order, item, ticket }, data, h
           <button type="button" disabled={busy} onClick={close} className="text-sm px-4">
             取消
           </button>
-          <button disabled={busy} className="px-5 py-2 bg-brand-600 text-white text-sm rounded-xl">
+          <button
+            disabled={busy || (action === 'RETURN' && !returnable)}
+            className="disabled:opacity-50 px-5 py-2 bg-brand-600 text-white text-sm rounded-xl"
+          >
             {busy ? '提交中…' : '确认提交'}
           </button>
         </div>
