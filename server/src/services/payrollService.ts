@@ -178,7 +178,7 @@ export async function calculateMonthlyPayroll(
     const nights = await db.queryOne<{ cnt: number }>(
       `SELECT COUNT(*) AS cnt FROM (
          SELECT attendance_date AS work_day FROM attendance_records
-         WHERE employee_id = ? AND is_night_shift = 1 AND attendance_date BETWEEN ? AND ?
+         WHERE employee_id = ? AND is_night_shift = 1 AND status NOT IN ('ABSENT','LEAVE','REST') AND attendance_date BETWEEN ? AND ?
          UNION
          SELECT s.shift_date FROM shift_schedules s
          WHERE s.employee_id = ? AND s.shift_type = 'NIGHT' AND s.shift_date BETWEEN ? AND ?

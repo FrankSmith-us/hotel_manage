@@ -1,3 +1,4 @@
+import { requireOpenPeriod } from './period';
 import { DbQueryRunner } from '../../db/adapter';
 import { AppError } from '../middleware/auth';
 import { AuthUser } from '../types';
@@ -6,6 +7,7 @@ import { getAvailableAdvanceBalance } from './workflowEngine';
 import { logApprovalAction } from './auditService';
 
 export async function reserveRecovery(tx: DbQueryRunner, advanceId: number, month: string, actor: AuthUser, requested?: number) {
+  await requireOpenPeriod(tx, month);
   const { advance, availableBalance } = await getAvailableAdvanceBalance(tx, advanceId);
   if (!advance || advance.status !== 'DISBURSED') throw new AppError(409, '借款未放款或已结清');
   const amount = requested ?? availableBalance;
@@ -14,6 +16,12 @@ export async function reserveRecovery(tx: DbQueryRunner, advanceId: number, mont
     'SELECT employee_id FROM cash_advances WHERE id = ?', [advanceId]
   );
   if (!employee?.employee_id) throw new AppError(400, '借款未关联员工');
+  const eligible = await tx.queryOne(
+    `SELECT id FROM employees WHERE id = ? AND SUBSTR(hire_date, 1, 7) <= ?
+     AND (resign_date IS NULL OR SUBSTR(resign_date, 1, 7) >= ?)`,
+    [employee.employee_id, month, month]
+  );
+  if (!eligible) throw new AppError(400, '工资扣回月份须在员工任职期内');
   const record = await tx.queryOne<{ status: string; batch_id: number | null }>(
     `SELECT status, batch_id FROM payroll_records WHERE employee_id = ? AND \`year_month\` = ?${tx.forUpdateSuffix()}`,
     [employee.employee_id, month]
@@ -63,5 +71,13 @@ export async function settleRecoveries(tx: DbQueryRunner, employeeId: number, mo
     await tx.execute("UPDATE salary_recoveries SET status = 'PAID', repayment_no = ? WHERE id = ?", [no, plan.id]);
     await logApprovalAction(tx, { bizType: 'CASH_ADVANCE', bizId: plan.advance_id, actor, action: 'REPAY',
       comment: `${month} 工资已扣回 ¥${amount.toFixed(2)}，还款单 ${no}` });
+  }
+  if (plans.length) {
+    await tx.execute(
+      `UPDATE offboarding_requests SET settlement_status = 'SETTLED', unsettled_advance_amount = 0, updated_at = ?
+       WHERE employee_id = ? AND status = 'COMPLETED' AND settlement_status = 'SALARY_DEDUCT'
+       AND NOT EXISTS (SELECT 1 FROM cash_advances WHERE employee_id = ? AND status = 'DISBURSED'
+         AND amount > offset_amount + repaid_amount)`, [nowIso(), employeeId, employeeId]
+    );
   }
 }

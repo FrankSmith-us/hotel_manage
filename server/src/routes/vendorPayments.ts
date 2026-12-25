@@ -1,3 +1,4 @@
+import { requireOpenPeriod } from '../services/period';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../../db';
@@ -156,6 +157,7 @@ router.post(
     const paymentNo = generateCode('VP');
 
     const vpId = await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, body.expense_month);
       const ins = await tx.execute(
         `INSERT INTO vendor_payments (
           payment_no, supplier_id, hotel_id, expense_month, category, amount,
@@ -276,6 +278,7 @@ router.post(
     const ref = pay_reference || generateCode('PAY');
 
     const payment = await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, ts.slice(0, 7));
       const row = await tx.queryOne<any>(
         `SELECT * FROM vendor_payments WHERE id = ?${tx.forUpdateSuffix()}`,
         [id]

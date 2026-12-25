@@ -1,3 +1,4 @@
+import { ensureAnnualLeave } from './annualLeave';
 import { reserveRecovery } from './salaryRecovery';
 import { AppError } from '../middleware/auth';
 import { DbAdapter, DbQueryRunner } from '../../db/adapter';
@@ -25,12 +26,27 @@ export async function completeOffboardingTx(
   }
 ): Promise<number> {
   const ts = nowIso();
+  const current = await tx.queryOne<{ status: string; settlement_status: string }>(
+    `SELECT status, settlement_status FROM offboarding_requests WHERE id = ?${tx.forUpdateSuffix()}`, [off.id]
+  );
+  if (current?.status !== 'APPROVED' || current.settlement_status !== options?.settlementStatus) {
+    throw new AppError(409, '离职申请状态已变化，请刷新后重试');
+  }
+  const uncleared = await tx.queryOne(
+    "SELECT id FROM offboarding_clearance_items WHERE offboarding_id = ? AND status <> 'CLEARED' LIMIT 1", [off.id]
+  );
+  if (uncleared) throw new AppError(409, '离职清查未完成');
   const emp = await tx.queryOne<{ id: number; position: string; hotel_id: number }>(
     'SELECT id, position, hotel_id FROM employees WHERE id = ?',
     [off.employee_id]
   );
   if (!emp) throw new Error(`员工 ${off.employee_id} 不存在`);
 
+  const pendingAdvance = await tx.queryOne(
+    "SELECT id FROM cash_advances WHERE employee_id = ? AND status IN ('APPROVED','PENDING_APPROVAL','RETURNED') LIMIT 1",
+    [off.employee_id]
+  );
+  if (pendingAdvance) throw new AppError(409, '请先处理员工未完成的借款申请');
   const debts = await tx.query<{ id: number }>(
     `SELECT id FROM cash_advances WHERE employee_id = ? AND status = 'DISBURSED'
      AND amount > offset_amount + repaid_amount ORDER BY id${tx.forUpdateSuffix()}`, [off.employee_id]
@@ -100,7 +116,7 @@ export async function completeOffboardingTx(
      WHERE id = ?`,
     [
       archId,
-      JSON.stringify(options?.checklist || { work_handover: true, assets_returned: true, finance_settled: true }),
+      JSON.stringify({ work_handover: true, assets_returned: true, finance_settled: !debts.length }),
       ts,
       options?.settlementStatus ?? 'SETTLED',
       ts,
@@ -224,6 +240,7 @@ export async function runScheduledJobs(
   triggeredBy?: AuthUser
 ): Promise<{ executedOffboardings: number; executedChanges: number; sentReminders: number }> {
   const today = todayStr();
+  await ensureAnnualLeave(db);
   const dueList = await db.query<{
     id: number;
     request_no: string;
@@ -243,7 +260,7 @@ export async function runScheduledJobs(
   let executedOffboardings = 0;
   for (const off of dueList) {
     const blocked = await db.queryOne<{ cnt: number }>(
-      `SELECT COUNT(*) AS cnt FROM offboarding_clearance_items WHERE offboarding_id = ? AND status = 'BLOCKED'`,
+      `SELECT COUNT(*) AS cnt FROM offboarding_clearance_items WHERE offboarding_id = ? AND status <> 'CLEARED'`,
       [off.id]
     );
     if (blocked && Number(blocked.cnt) > 0) continue;

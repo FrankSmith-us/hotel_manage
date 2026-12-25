@@ -1,3 +1,5 @@
+import { exitStatement } from '../services/exitStatement';
+import periods from './periods';
 import { Router } from 'express';
 import { getDb } from '../../db';
 import { asyncHandler, authenticate, buildHotelScopeSql, getScopeFilter, requireRoles } from '../middleware/auth';
@@ -7,6 +9,12 @@ import { currentYearMonth, offsetYearMonth, roundMoney } from '../utils/numbers'
 
 const router = Router();
 router.use(authenticate);
+router.use('/periods', periods);
+router.get('/exit/:id', requireRoles('HQ_ADMIN', 'GENERAL_MANAGER', 'HR_MANAGER', 'FINANCE'),
+  asyncHandler(async (req, res) => {
+    res.json(await getDb().transaction(tx => exitStatement(tx, Number(req.params.id))));
+  })
+);
 
 router.get(
   '/expenses',

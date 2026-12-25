@@ -17,7 +17,9 @@ interface ScheduleResponse {
     position: string;
     department_name: string;
   }>;
+  replacements: Record<number, { id: number; name: string; position: string }[]>;
   shifts: Array<{
+    emp_name: string;
     id: number;
     employee_id: number;
     home_hotel_id: number;
@@ -152,6 +154,23 @@ export function SchedulesPage() {
         </div>
       </div>
 
+      {canEdit && data?.shifts.filter(s => s.needs_cover && s.home_hotel_id === hotelId).map(s => (
+        <section key={s.id} className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-sm space-y-2">
+          <strong>{s.shift_date} · {s.emp_name} 已请假 · {s.assigned_hotel_name} {SHIFT_OPTIONS.find(o => o.value === s.shift_type)?.label}</strong>
+          <p>同部门可替班人员（同岗位优先，请确认员工意愿和休息安排）</p>
+          {!data.replacements[s.id]?.length && <p>暂无符合条件的人员，请协调其他门店。</p>}
+          {data.replacements[s.id]?.map(c => <button key={c.id} className="mr-2 bg-white rounded-lg border px-3 py-2" onClick={async () => {
+            if (!window.confirm(`确定由 ${c.name} 替班并将 ${s.emp_name} 当日改为休息？`)) return;
+            try {
+              await apiFetch('/api/schedules/assign', { method: 'PUT', body: JSON.stringify({ assignments: [{
+                cover_id: s.id, employee_id: c.id, shift_date: s.shift_date, shift_type: s.shift_type, assigned_hotel_id: s.assigned_hotel_id,
+              }] }) });
+              showToast('替班已确认');
+              await load();
+            } catch (err) { showToast(err instanceof Error ? err.message : '替班失败', 'error'); }
+          }}>{c.name} · {c.position}</button>)}
+        </section>
+      ))}
       {/* Shift Legend */}
       <div className="flex flex-wrap items-center gap-2 text-xs">
         {SHIFT_OPTIONS.map((opt) => (

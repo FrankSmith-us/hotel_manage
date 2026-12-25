@@ -52,6 +52,41 @@ async function loginAs(username: string, password = 'Hotel@2026'): Promise<strin
   return res.data.token;
 }
 
+async function clearExit(id: number) {
+  const token = await loginAs('admin');
+  const list = await req('GET', `/api/hr-flows/offboarding/${id}/clearance`, { token });
+  assert.equal(list.status, 200);
+  for (const item of list.data.items) {
+    if (item.status !== 'PENDING') continue;
+    const result = await req('POST', `/api/hr-flows/offboarding/${id}/clearance/${item.id}`, {
+      token, body: { status: 'CLEARED' },
+    });
+    assert.equal(result.status, 200, result.text);
+  }
+}
+
+async function finishExit(employeeId: number, lastDay: string) {
+  const token = await loginAs('admin');
+  const created = await req('POST', '/api/hr-flows/offboarding', {
+    token, body: { employee_id: employeeId, last_working_date: lastDay, resign_reason_code: 'PERSONAL', resign_reason_detail: '个人离职' },
+  });
+  assert.equal(created.status, 201, created.text);
+  const id = created.data.request.id;
+  const steps = await getDb().query<{ username: string }>(
+    `SELECT u.username FROM approval_steps s JOIN users u ON u.id = s.approver_user_id
+     WHERE s.biz_type = 'OFFBOARDING' AND s.biz_id = ? ORDER BY step_order`, [id]
+  );
+  for (const step of steps) {
+    const action = await req('POST', `/api/hr-flows/offboarding/${id}/action`, {
+      token: await loginAs(step.username), body: { action: 'APPROVE' },
+    });
+    assert.equal(action.status, 200, action.text);
+  }
+  await clearExit(id);
+  const completed = await req('POST', `/api/hr-flows/offboarding/${id}/complete`, { token, body: {} });
+  assert.equal(completed.status, 200, completed.text);
+}
+
 describe('YueQi Hotel Ops API Integration Suite', () => {
   before(async () => {
     process.env.DEMO_ROLE_SWITCH = 'true';
@@ -73,6 +108,41 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
   after(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await closeDb();
+  });
+
+  it('Bank reconciliation checks amounts, duplicate references, role and period locks', async () => {
+    const token = await loginAs('finance');
+    const month = '2020-01';
+    const post = (action: string, bank: { ref: string; amount: number }[], period = month) =>
+      req('POST', '/api/reports/periods', { token, body: { action, month: period, bank } });
+    assert.equal((await req('POST', '/api/reports/periods', {
+      token: await loginAs('staff_sh'), body: { month, action: 'view' },
+    })).status, 403);
+    for (const i of [1, 2]) {
+      await getDb().execute(
+        `INSERT INTO cash_advances (advance_no, applicant_id, hotel_id, amount, repaid_amount, purpose, expected_settle_date,
+         status, payment_ref, disbursed_at, created_at, updated_at)
+         VALUES (?, 1, 2, 15.55, 15.55, '对账测试', '2020-01-10', 'SETTLED', 'BANK-JAN', '2020-01-02', ?, ?)`,
+        ['BANK-TEST-' + i, nowIso(), nowIso()]
+      );
+    }
+    const row = { ref: 'BANK-JAN', amount: 31.1 };
+    assert.equal((await post('close', [], currentYearMonth())).status, 409);
+    assert.equal((await post('close', [])).status, 409);
+    assert.equal((await post('check', [row, row])).status, 400);
+    assert.equal((await post('close', [{ ...row, amount: 30 }])).status, 409);
+    const matched = await post('check', [row]);
+    assert.equal(matched.status, 200, matched.text);
+    assert.equal(matched.data.details[0].matched, true);
+    assert.equal((await post('close', [row])).status, 200);
+    assert.equal((await post('close', [row])).status, 409);
+    assert.equal((await post('view', [])).data.details[0].book, 31.1);
+    assert.equal((await req('PUT', '/api/budgets', {
+      token, body: { hotel_id: 2, year_month: month, category: 'OTHER', budget_amount: 300, reason: '已关闭月份' },
+    })).status, 409);
+    assert.equal((await req('POST', '/api/payroll/calculate', {
+      token: await loginAs('hr'), body: { yearMonth: month },
+    })).status, 409);
   });
 
   it('MySQL and SQLite schemas define identical tables', () => {
@@ -97,7 +167,7 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       'petty_cash_ledger', 'regions', 'reimbursement_allocations', 'reimbursement_items',
       'reimbursements', 'schedule_publications', 'shift_definitions', 'shift_schedules',
       'shift_swap_requests', 'store_budgets', 'suppliers', 'users',
-      'vendor_payments', 'salary_recoveries',
+      'vendor_payments', 'salary_recoveries', 'finance_periods',
     ];
     for (const table of coreTables) assert.ok(mysqlTables.includes(table), table);
     assert.deepEqual(mysqlTables, sqliteTables);
@@ -1024,7 +1094,8 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       token: hrToken,
       body: { event_type: 'RESIGN', reason: '个人原因离职' },
     });
-    assert.equal(resignRes.status, 200);
+    assert.equal(resignRes.status, 400);
+    await finishExit(onboardRes.data.employee.id, todayStr());
     const uAfterResign = await db.queryOne<{ is_active: number }>('SELECT is_active FROM users WHERE username = ?', ['resign_test_u']);
     assert.equal(Number(uAfterResign?.is_active), 0);
   });
@@ -1352,6 +1423,7 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     assert.equal((await req('POST', `/api/hr-flows/offboarding/${offId}/action`, { token: mgrShToken, body: { action: 'APPROVE' } })).status, 200);
     assert.equal((await req('POST', `/api/hr-flows/offboarding/${offId}/action`, { token: hrToken, body: { action: 'APPROVE' } })).status, 200);
 
+    await clearExit(offId);
     const offComplete = await req('POST', `/api/hr-flows/offboarding/${offId}/complete`, {
       token: hrToken,
       body: { checklist: { work_handover: true, assets_returned: true, finance_settled: true } },
@@ -1749,6 +1821,10 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     });
     assert.equal(failRes.status, 200);
 
+    const changedRecipient = await req('PATCH', `/api/reimbursements/${cid}/payee`, {
+      token: staffToken, body: { payment_type: 'CORPORATE', payee_name: '其他公司', payee_bank: '测试银行', payee_account: '12345678' },
+    });
+    assert.equal(changedRecipient.status, 400);
     const fixPayee = await req('PATCH', `/api/reimbursements/${cid}/payee`, {
       token: staffToken,
       body: {
@@ -1974,7 +2050,8 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
         reason: '个人原因离职',
       },
     });
-    assert.equal(resignLife.status, 200);
+    assert.equal(resignLife.status, 400);
+    await finishExit(resEmpId, '2026-06-15');
 
     // 3. Calculate payroll for 2026-06 on hotel 2
     const calcRes = await req('POST', '/api/payroll/calculate', {
@@ -2019,6 +2096,13 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     );
     assert.equal(updRes.data.record.net_pay, expectedNet);
 
+    await getDb().execute("UPDATE payroll_records SET status = 'CONFIRMED' WHERE id = ?", [midRec.id]);
+    const review = (token: string) => req('POST', `/api/payroll/${midRec.id}/review-legacy`, {
+      token, body: { reason: '旧版未付款工资重新复核' },
+    });
+    assert.equal((await review(staffToken)).status, 403);
+    assert.equal((await review(hrToken)).status, 200);
+    assert.equal((await review(hrToken)).status, 409);
     // 5. Legacy direct confirmation is blocked. Submission freezes the records.
     assert.equal((await req('POST', '/api/payroll/confirm', { token: finToken, body: { yearMonth: ym, hotelId: 2 } })).status, 409);
     const submit = () => req('POST', '/api/payroll/batches/submit', { token: hrToken, body: { yearMonth: ym, hotelId: 2 } });
@@ -2132,6 +2216,7 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     assert.equal(okClear.status, 200);
 
     // 4. Schedule for effective date (tomorrow) -> remains APPROVED with scheduled_execute = 1
+    await clearExit(offId);
     const schedRes = await req('POST', `/api/hr-flows/offboarding/${offId}/complete`, {
       token: hrToken,
       body: { schedule_for_effective_date: true, allow_salary_deduct: true },
@@ -2148,6 +2233,11 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       body: { allow_salary_deduct: true },
     });
     assert.equal(compNow.status, 200);
+    const statement = await req('GET', `/api/reports/exit/${empId}`, { token: finToken });
+    assert.equal(statement.status, 200);
+    assert.equal(statement.data.outstanding, 500);
+    assert.equal(statement.data.complete, false);
+    assert.equal((await req('GET', `/api/reports/exit/${empId}`, { token: mgrToken })).status, 403);
     assert.ok(compNow.data.archiveId > 0);
     const plan = await getDb().queryOne<{ amount: number }>(
       "SELECT amount FROM salary_recoveries WHERE advance_id = ? AND status = 'PENDING'", [advId]
@@ -2473,6 +2563,28 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     });
     assert.equal(conflictShift.status, 400);
 
+    // A matching colleague may take the shift only while the vacancy remains.
+    const db = getDb();
+    const original = await db.queryOne<{ department_id: number }>('SELECT department_id FROM employees WHERE id = ?', [emp2Id]);
+    await db.execute('UPDATE employees SET department_id = (SELECT department_id FROM employees WHERE id = ?) WHERE id = ?', [emp1Id, emp2Id]);
+    await db.execute("UPDATE shift_schedules SET shift_type = 'OFF' WHERE employee_id = ? AND shift_date = ?", [emp2Id, wednesday]);
+    const slot = await db.queryOne<{ id: number }>('SELECT id FROM shift_schedules WHERE employee_id = ? AND shift_date = ?', [emp1Id, wednesday]);
+    if (slot) {
+      await db.execute("UPDATE shift_schedules SET shift_type = 'MORNING', assigned_hotel_id = 2 WHERE id = ?", [slot.id]);
+    } else {
+      await db.execute(`INSERT INTO shift_schedules (employee_id, home_hotel_id, assigned_hotel_id, shift_date, shift_type, created_at, updated_at)
+        VALUES (?,2,2,?,'MORNING',?,?)`, [emp1Id, wednesday, nowIso(), nowIso()]);
+    }
+    const week = await req('GET', `/api/schedules?hotelId=2&weekStart=${monday}`, { token: mgrToken });
+    const gap = week.data.shifts.find((s: any) => s.employee_id === emp1Id && s.shift_date === wednesday);
+    assert.ok(week.data.replacements[gap.id].some((c: any) => c.id === emp2Id));
+    const cover = () => req('PUT', '/api/schedules/assign', { token: mgrToken, body: { assignments: [{
+      cover_id: gap.id, employee_id: emp2Id, shift_date: wednesday, shift_type: 'MORNING', assigned_hotel_id: 2,
+    }] } });
+    assert.equal((await cover()).status, 200);
+    assert.equal((await cover()).status, 409);
+    await db.execute('UPDATE employees SET department_id = ? WHERE id = ?', [original!.department_id, emp2Id]);
+
     // 3. Assign tuesday shifts for emp1Id (MORNING) and emp2Id (EVENING), then swap
     assert.equal(
       (
@@ -2511,6 +2623,9 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       (await req('POST', '/api/schedules/publish', { token: mgrToken, body: { hotel_id: 2, week_start: monday, action: 'LOCK' } })).status,
       200
     );
+    assert.equal((await req('POST', '/api/schedules/publish', {
+      token: mgrToken, body: { hotel_id: 2, week_start: monday, action: 'PUBLISH' },
+    })).status, 409);
     assert.equal(
       (
         await req('PUT', '/api/schedules/assign', {
@@ -3367,7 +3482,8 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       token: hrToken,
       body: { event_type: 'RESIGN', effective_date: todayStr(), reason: '门店关闭前人员离职' },
     });
-    assert.equal(resignRes.status, 200);
+    assert.equal(resignRes.status, 400);
+    await finishExit(empId, todayStr());
 
     // 5. Submit closure request -> 201 (PENDING_APPROVAL)
     const submitRes = await req('POST', `/api/organization/hotels/${testHotelId}/closure-requests`, {
@@ -3498,6 +3614,7 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     assert.ok(mgrDash.data.myApplications.some((x: any) => x.biz_type === 'OFFBOARDING' && Number(x.biz_id) === Number(offId)));
 
     // HR completes offboarding -> employee RESIGNED & login disabled (401)
+    await clearExit(offId);
     const hrComp = await req('POST', `/api/hr-flows/offboarding/${offId}/complete`, {
       token: hrToken,
       body: {},

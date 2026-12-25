@@ -616,6 +616,13 @@ CREATE TABLE IF NOT EXISTS budget_change_logs (
   CONSTRAINT fk_budget_logs_user FOREIGN KEY (changed_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS finance_periods (
+  period_month VARCHAR(7) PRIMARY KEY,
+  statement_json LONGTEXT NULL,
+  closed_at VARCHAR(32) NULL,
+  operator_id BIGINT NULL
+);
+
 CREATE TABLE IF NOT EXISTS salary_recoveries (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   advance_id BIGINT NOT NULL,

@@ -1,3 +1,4 @@
+import { requireOpenPeriod } from '../services/period';
 import { pendingRecoveries, settleRecoveries } from '../services/salaryRecovery';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -86,6 +87,7 @@ router.post(
 
     const db = getDb();
     const result = await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, body.yearMonth);
       return calculateMonthlyPayroll(tx, {
         yearMonth: body.yearMonth,
         hotelId: body.hotelId,
@@ -203,6 +205,28 @@ router.put(
     res.json({ record: updated });
   })
 );
+
+// Older installations allowed confirmation without creating a batch.
+router.post('/:id/review-legacy', requireRoles('HQ_ADMIN', 'HR_MANAGER'), asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const reason = z.string().trim().min(2).max(200).parse(req.body.reason);
+  await getDb().transaction(async tx => {
+    const record = await tx.queryOne<{ period: string; employee_id: number }>(
+      "SELECT p.year_month AS period, employee_id FROM payroll_records p WHERE id = ? AND status = 'CONFIRMED' AND batch_id IS NULL",
+      [id]
+    );
+    if (!record) throw new AppError(409, '仅可处理旧版无批次且未发放的锁账记录');
+    if (record.employee_id === req.user!.employee_id) throw new AppError(403, '不可操作本人工资');
+    await requireOpenPeriod(tx, record.period);
+    const updated = await tx.execute(
+      `UPDATE payroll_records SET status = 'DRAFT', confirmed_by = NULL, confirmed_at = NULL, payslip_viewed_at = NULL, updated_at = ?
+       WHERE id = ? AND status = 'CONFIRMED' AND batch_id IS NULL`, [nowIso(), id]
+    );
+    if (updated.affectedRows !== 1) throw new AppError(409, '工资状态已变化');
+    await logApprovalAction(tx, { bizType: 'PAYROLL', bizId: id, action: 'REVIEW_LEGACY', actor: req.user!, comment: reason });
+  });
+  res.json({ ok: true });
+}));
 
 router.post(['/confirm', '/mark-paid'], (_req, res) => {
   res.status(409).json({ message: '请通过工资批次审批和发放，不能直接锁账或发放' });
@@ -378,6 +402,7 @@ router.post(
     const batchNo = generateCode('PAY');
 
     const batch = await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, body.yearMonth);
       const cond = ['`year_month` = ?', `status = 'DRAFT'`, 'batch_id IS NULL'];
       const params: unknown[] = [body.yearMonth];
       if (body.hotelId) {
@@ -637,6 +662,7 @@ router.post(
     const db = getDb();
     const ts = nowIso();
     await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, ts.slice(0, 7));
       const batch = await tx.queryOne<{ id: number; status: string; submitted_by: number; total_employees: number; total_gross: number; total_net: number }>(
         `SELECT id, status, submitted_by, total_employees, total_gross, total_net FROM payroll_batches WHERE id = ?${tx.forUpdateSuffix()}`,
         [id]

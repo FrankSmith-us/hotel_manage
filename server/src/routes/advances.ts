@@ -1,3 +1,4 @@
+import { requireOpenPeriod } from '../services/period';
 import { reserveRecovery } from '../services/salaryRecovery';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -539,18 +540,24 @@ router.post(
     const id = Number(req.params.id);
     const { payment_ref } = z
       .object({
-        payment_ref: z.string().min(2, '请填写财务打款流水号'),
+        payment_ref: z.string().trim().min(2, '请填写财务打款流水号'),
       })
       .parse(req.body);
 
     const db = getDb();
     const ts = nowIso();
     await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, ts.slice(0, 7));
       const adv = await tx.queryOne<{ id: number; applicant_id: number; status: string }>(
         `SELECT id, applicant_id, status FROM cash_advances WHERE id = ?${tx.forUpdateSuffix()}`,
         [id]
       );
       if (!adv) throw new AppError(404, '借款单不存在');
+      const active = await tx.queryOne(
+        `SELECT u.id FROM users u JOIN employees e ON e.id = u.employee_id
+         WHERE u.id = ? AND u.is_active = 1 AND e.status IN ('ACTIVE','PROBATION')${tx.forUpdateSuffix()}`, [adv.applicant_id]
+      );
+      if (!active) throw new AppError(409, '借款人已离职或账号停用，不能继续放款');
       assertSegregation(req.user!.id, adv.applicant_id, '禁止为本人的借款单执行放款');
       if (adv.status !== 'APPROVED') throw new AppError(400, '仅已审批通过的借款单可放款');
 
@@ -590,8 +597,10 @@ router.post(
     const db = getDb();
     const ts = nowIso();
     const repayAmt = roundMoney(body.amount);
+    if (body.repayment_method === 'BANK_TRANSFER' && !body.payment_ref) throw new AppError(400, '请填写银行还款流水号');
 
     const result = await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, ts.slice(0, 7));
       const adv = await tx.queryOne<{
         id: number;
         applicant_id: number;

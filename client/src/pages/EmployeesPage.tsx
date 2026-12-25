@@ -1,3 +1,4 @@
+import { ExitStatement } from '../components/ExitStatement';
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle, Archive, CheckCircle2, FileText, Plus, Search, UserCheck, UserCog, UserMinus, XCircle } from 'lucide-react';
@@ -453,11 +454,11 @@ export function EmployeesPage() {
   const handleCompleteOffboarding = async (id: number) => {
     if (!window.confirm('确认办结离职？员工状态将变为「已离职」，登录账号停用，所有历史记录将归档。')) return;
     try {
-      await apiFetch(`/api/hr-flows/offboarding/${id}/complete`, {
+      const result = await apiFetch<{ scheduled?: boolean }>(`/api/hr-flows/offboarding/${id}/complete`, {
         method: 'POST',
-        body: JSON.stringify({ checklist: { work_handover: true, assets_returned: true, finance_settled: true } }),
+        body: JSON.stringify({ schedule_for_effective_date: true }),
       });
-      showToast('离职手续已办结，人员状态已更新为「已离职」并完成档案归档');
+      showToast(result.scheduled ? '已预约在最后工作日执行离职' : '离职手续已办结，人员状态已更新为「已离职」并完成档案归档');
       window.dispatchEvent(new Event('dashboard-refresh'));
       await load();
     } catch (err) {
@@ -869,10 +870,15 @@ export function EmployeesPage() {
                               >
                                 {ci.item_label}:{' '}
                                 {ci.status === 'CLEARED' ? '已清' : ci.status === 'BLOCKED' ? '阻塞' : '待清'}
-                                {ci.status !== 'CLEARED' && r.status === 'APPROVED' && r.canClear && (
+                                {ci.status !== 'CLEARED' && r.status === 'APPROVED' && r.canClear && (ci.department_role === user?.role || user?.role === 'HQ_ADMIN') && (
                                   <button
                                     type="button"
-                                    onClick={() => handleClearanceItem(r.id, ci.id, ci.item_key === 'ADVANCE_SETTLE')}
+                                    onClick={() => {
+                                      const deduct = ci.item_key === 'ADVANCE_SETTLE' && Number(r.unsettled_advances) > 0;
+                                      if (!deduct || window.confirm('尚有未结借款。确认已有扣款授权，并同意从离职月工资扣回？')) {
+                                        handleClearanceItem(r.id, ci.id, deduct);
+                                      }
+                                    }}
                                     className="underline text-brand-700 ml-0.5"
                                   >
                                     确认
@@ -1130,7 +1136,7 @@ export function EmployeesPage() {
               <option value="CONFIRM">试用期转正</option>
               <option value="TRANSFER">跨店/跨部门调动</option>
               <option value="PROMOTE">晋升调岗</option>
-              <option value="RESIGN">办理离职</option>
+
             </select>
           </div>
           {lcType === 'TRANSFER' && (
@@ -1585,6 +1591,8 @@ export function EmployeesPage() {
       >
         {archiveDetail && (
           <div className="space-y-4 text-xs max-h-[70vh] overflow-y-auto pr-1">
+            {['HQ_ADMIN','HR_MANAGER','FINANCE','GENERAL_MANAGER'].includes(user?.role || '') &&
+              <ExitStatement key={archiveDetail.employee_id} employeeId={archiveDetail.employee_id} />}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-stone-50 p-3.5 rounded-xl border border-stone-200">
               <div>
                 <span className="text-stone-400 block">入职日期</span>

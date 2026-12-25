@@ -1,3 +1,4 @@
+import { ensureAnnualLeave } from '../services/annualLeave';
 import { DbQueryRunner } from '../../db/adapter';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -150,7 +151,7 @@ router.get(
   })
 );
 
-async function checkCalendar(tx: DbQueryRunner, employeeId: number, start: string, end: string) {
+async function checkCalendar(tx: DbQueryRunner, employeeId: number, start: string, end: string, hours = 0) {
   // Serialize submissions across both leave and overtime endpoints.
   await tx.queryOne(`SELECT id FROM employees WHERE id = ?${tx.forUpdateSuffix()}`, [employeeId]);
   const leave = await tx.queryOne(
@@ -162,6 +163,21 @@ async function checkCalendar(tx: DbQueryRunner, employeeId: number, start: strin
      AND overtime_date BETWEEN ? AND ? LIMIT 1${tx.forUpdateSuffix()}`, [employeeId, start, end]
   );
   if (leave || overtime) throw new AppError(409, '日期与审批中或已通过的请假、加班记录重叠');
+  if (hours > 0) {
+    if (start !== end) throw new AppError(400, '请按实际日期逐日登记加班');
+    const month = start.slice(0, 7) + '-%';
+    const sum = await tx.queryOne<{ hours: number }>(
+      `SELECT SUM(hours) AS hours FROM (
+         SELECT hours FROM overtime_requests WHERE employee_id = ? AND overtime_date LIKE ?
+           AND status IN ('PENDING_APPROVAL','APPROVED')
+         UNION ALL SELECT hours FROM leave_requests WHERE employee_id = ? AND start_date LIKE ?
+           AND leave_type = 'OVERTIME' AND status IN ('PENDING_APPROVAL','APPROVED')
+       ) entries`, [employeeId, month, employeeId, month]
+    );
+    if (Number(sum?.hours || 0) + hours > BUSINESS_RULES.overtime.maxHoursPerMonth) {
+      throw new AppError(400, '当月累计加班时长超过限额');
+    }
+  }
 }
 
 const createLeaveSchema = z.object({
@@ -202,7 +218,7 @@ router.post(
     let effectiveDays = body.days;
     if (body.leave_type === 'OVERTIME') {
       effectiveDays = 0;
-      const maxOvertimeHours = Math.min(36, calendarDays * 24);
+      const maxOvertimeHours = BUSINESS_RULES.overtime.maxHoursPerRequest;
       if (body.hours < 0.5 || body.hours > maxOvertimeHours) {
         throw new AppError(400, `加班时长须在 0.5 ~ ${maxOvertimeHours} 小时之间`);
       }
@@ -226,7 +242,7 @@ router.post(
     // D-02: GENERAL_MANAGER leave uses filing/auto-approve mode
     if (user.role === 'GENERAL_MANAGER') {
       const leaveId = await db.transaction(async (tx) => {
-        await checkCalendar(tx, user.employee_id!, body.start_date, body.end_date);
+        await checkCalendar(tx, user.employee_id!, body.start_date, body.end_date, body.leave_type === 'OVERTIME' ? body.hours : 0);
         if (tracksBalance) {
           const bal = await tx.queryOne<{ id: number; total_days: number; used_days: number; pending_days: number }>(
             `SELECT id, total_days, used_days, pending_days FROM leave_balances
@@ -287,7 +303,7 @@ router.post(
     const route = resolved.steps;
 
     const leaveId = await db.transaction(async (tx) => {
-      await checkCalendar(tx, user.employee_id!, body.start_date, body.end_date);
+      await checkCalendar(tx, user.employee_id!, body.start_date, body.end_date, body.leave_type === 'OVERTIME' ? body.hours : 0);
       if (tracksBalance) {
         const bal = await tx.queryOne<{ id: number; total_days: number; used_days: number; pending_days: number }>(
           `SELECT id, total_days, used_days, pending_days FROM leave_balances
@@ -628,35 +644,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const { year } = z.object({ year: z.number().int().min(2020).max(2099) }).parse(req.body);
     const db = getDb();
-    const ts = nowIso();
-    const employees = await db.query<{ id: number; hire_date: string }>(
-      `SELECT id, hire_date FROM employees WHERE status IN ('ACTIVE', 'PROBATION')`
-    );
-
-    let initialized = 0;
-    await db.transaction(async (tx) => {
-      for (const emp of employees) {
-        const hireYear = Number(emp.hire_date.slice(0, 4));
-        const tenureYears = Math.max(0, year - hireYear);
-        let annualDays = BUSINESS_RULES.annualLeave.under10Years;
-        if (tenureYears >= 20) annualDays = BUSINESS_RULES.annualLeave.over20Years;
-        else if (tenureYears >= 10) annualDays = BUSINESS_RULES.annualLeave.under20Years;
-
-        const existing = await tx.queryOne<{ id: number }>(
-          `SELECT id FROM leave_balances WHERE employee_id = ? AND year = ? AND leave_type = 'ANNUAL'`,
-          [emp.id, year]
-        );
-        if (!existing) {
-          await tx.execute(
-            `INSERT INTO leave_balances (employee_id, year, leave_type, total_days, used_days, pending_days, updated_at)
-             VALUES (?, ?, 'ANNUAL', ?, 0, 0, ?)`,
-            [emp.id, year, annualDays, ts]
-          );
-          initialized++;
-        }
-      }
-    });
-
+    const initialized = await ensureAnnualLeave(db, year);
     res.json({ ok: true, year, initialized });
   })
 );
@@ -805,20 +793,6 @@ router.post(
     }
 
     const db = getDb();
-    const ym = body.overtime_date.slice(0, 7);
-    const monthSumRow = await db.queryOne<{ total_h: number }>(
-      `SELECT COALESCE(SUM(hours), 0) AS total_h FROM overtime_requests
-       WHERE employee_id = ? AND overtime_date LIKE ? AND status IN ('PENDING_APPROVAL', 'APPROVED')`,
-      [user.employee_id, `${ym}%`]
-    );
-    const currentMonthHours = Number(monthSumRow?.total_h || 0);
-    if (currentMonthHours + body.hours > BUSINESS_RULES.overtime.maxHoursPerMonth) {
-      throw new AppError(
-        400,
-        `当月累计加班不能超过 ${BUSINESS_RULES.overtime.maxHoursPerMonth} 小时（已申请 ${currentMonthHours}h）`
-      );
-    }
-
     let dayType = body.day_type;
     if (!dayType) {
       const hol = await db.queryOne<{ day_type: string }>(
@@ -844,7 +818,7 @@ router.post(
     const ts = nowIso();
     const requestNo = generateCode('OT');
     const otId = await db.transaction(async (tx) => {
-      await checkCalendar(tx, user.employee_id!, body.overtime_date, body.overtime_date);
+      await checkCalendar(tx, user.employee_id!, body.overtime_date, body.overtime_date, body.hours);
       const ins = await tx.execute(
         `INSERT INTO overtime_requests (
           request_no, employee_id, hotel_id, overtime_date, day_type, hours, comp_mode, multiplier,

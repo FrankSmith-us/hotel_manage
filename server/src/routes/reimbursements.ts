@@ -1,3 +1,4 @@
+import { requireOpenPeriod } from '../services/period';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
@@ -760,6 +761,7 @@ router.post(
     const claimNo = generateCode('BX');
 
     const claimId = await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, body.expense_month);
       if (body.cash_advance_id) {
         const { advance, availableBalance } = await getAvailableAdvanceBalance(tx, body.cash_advance_id);
         if (!advance || advance.status !== 'DISBURSED') {
@@ -933,6 +935,7 @@ router.put(
     const ts = nowIso();
 
     await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, body.expense_month);
       const existing = await tx.queryOne<{
         id: number;
         applicant_id: number;
@@ -1409,7 +1412,7 @@ router.post(
       .object({
         reimbursement_ids: z.array(z.number().int().positive()).min(1, '请选择至少一条待打款报销单'),
         payment_channel: z.enum(['BANK_TRANSFER', 'ALIPAY_CORP', 'WECHAT_CORP', 'CASH']).default('BANK_TRANSFER'),
-        payment_ref: z.string().min(2, '请填写打款流水号'),
+        payment_ref: z.string().trim().min(2, '请填写打款流水号'),
       })
       .parse(req.body);
 
@@ -1417,6 +1420,7 @@ router.post(
     const ts = nowIso();
 
     await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, ts.slice(0, 7));
       for (const claimId of body.reimbursement_ids) {
         const claim = await tx.queryOne<{
           id: number;
@@ -1606,8 +1610,8 @@ router.patch(
     const db = getDb();
     const ts = nowIso();
     await db.transaction(async (tx) => {
-      const claim = await tx.queryOne<{ id: number; applicant_id: number; status: string }>(
-        `SELECT id, applicant_id, status FROM reimbursements WHERE id = ?${tx.forUpdateSuffix()}`,
+      const claim = await tx.queryOne<{ id: number; applicant_id: number; status: string; payment_type: string; payee_name: string }>(
+        `SELECT id, applicant_id, status, payment_type, payee_name FROM reimbursements WHERE id = ?${tx.forUpdateSuffix()}`,
         [id]
       );
       if (!claim) throw new AppError(404, '报销单不存在');
@@ -1616,6 +1620,9 @@ router.patch(
       }
       if (claim.status !== 'PAYMENT_FAILED') {
         throw new AppError(400, '仅付款失败待更正(PAYMENT_FAILED)状态的报销单可修改收款信息');
+      }
+      if (body.payment_type !== claim.payment_type || body.payee_name !== claim.payee_name.trim()) {
+        throw new AppError(400, '付款失败后只能更正银行和账号，不能更换已审批的收款主体');
       }
       if (body.payment_type === 'PERSONAL' && BUSINESS_RULES.reimbursement.requireSameNameForPersonal) {
         const appUser = await tx.queryOne<{ employee_id: number | null; display_name: string }>(

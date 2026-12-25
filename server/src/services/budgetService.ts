@@ -12,6 +12,7 @@ export interface BudgetSummaryRow {
   budget_amount: number;
   paid_amount: number;
   pending_amount: number;
+  approved_amount: number;
   used_amount: number;
   remaining_amount: number;
   utilization_pct: number;
@@ -69,18 +70,19 @@ export async function getStoreBudgetSummary(
      FROM reimbursement_items ri
      JOIN reimbursements r ON r.id = ri.reimbursement_id
      WHERE r.expense_month = ?
-       AND r.status IN ('PENDING_APPROVAL', 'APPROVED', 'PAID')
+       AND r.status IN ('PENDING_APPROVAL', 'APPROVED', 'PAYMENT_FAILED', 'PAID')
      GROUP BY r.hotel_id, ri.category, r.status`,
     [params.yearMonth]
   );
 
-  const usageMap = new Map<string, { paid: number; pending: number }>();
+  const usageMap = new Map<string, { paid: number; pending: number; approved: number }>();
   for (const row of usageRows) {
     const key = `${row.hotel_id}:${row.category}`;
-    const cur = usageMap.get(key) || { paid: 0, pending: 0 };
+    const cur = usageMap.get(key) || { paid: 0, pending: 0, approved: 0 };
     if (row.status === 'PAID') {
       cur.paid = roundMoney(cur.paid + Number(row.total_cat_amount));
     } else {
+      if (row.status !== 'PENDING_APPROVAL') cur.approved = roundMoney(cur.approved + Number(row.total_cat_amount));
       cur.pending = roundMoney(cur.pending + Number(row.total_cat_amount));
     }
     usageMap.set(key, cur);
@@ -88,7 +90,7 @@ export async function getStoreBudgetSummary(
 
   return budgets.map((b) => {
     const key = `${b.hotel_id}:${b.category}`;
-    const usage = usageMap.get(key) || { paid: 0, pending: 0 };
+    const usage = usageMap.get(key) || { paid: 0, pending: 0, approved: 0 };
     const budgetAmt = roundMoney(Number(b.budget_amount));
     const usedAmt = roundMoney(usage.paid + usage.pending);
     const remainingAmt = roundMoney(budgetAmt - usedAmt);
@@ -104,6 +106,7 @@ export async function getStoreBudgetSummary(
       budget_amount: budgetAmt,
       paid_amount: usage.paid,
       pending_amount: usage.pending,
+      approved_amount: usage.approved,
       used_amount: usedAmt,
       remaining_amount: remainingAmt,
       utilization_pct: utilizationPct,
@@ -187,7 +190,7 @@ export async function evaluateReimbursementRisks(
        WHERE r.hotel_id = ?
          AND r.expense_month = ?
          AND ri.category = ?
-         AND r.status IN ('PENDING_APPROVAL', 'APPROVED', 'PAID')
+         AND r.status IN ('PENDING_APPROVAL', 'APPROVED', 'PAYMENT_FAILED', 'PAID')
          ${excludeSql}`,
       usedParams
     );

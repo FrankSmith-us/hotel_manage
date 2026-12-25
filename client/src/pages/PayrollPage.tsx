@@ -445,6 +445,17 @@ export function PayrollPage() {
                   </td>
                   {canEditOrConfirm && (
                     <td className="px-4 py-3 text-right">
+                      {canCalculate && r.status === 'CONFIRMED' && !r.batch_id && (
+                        <button className="text-xs text-brand-700" onClick={async () => {
+                          const reason = window.prompt('请先核实银行未发放，再填写将旧版工资退回草稿的原因');
+                          if (!reason?.trim()) return;
+                          try {
+                            await apiFetch(`/api/payroll/${r.id}/review-legacy`, { method: 'POST', body: JSON.stringify({ reason }) });
+                            await load();
+                            showToast('已退回，请复核后提交批次审批');
+                          } catch (err) { showToast(err instanceof Error ? err.message : '退回失败', 'error'); }
+                        }}>旧账重新送审</button>
+                      )}
                       {r.status === 'DRAFT' && !r.batch_id && (
                         <button
                           onClick={() => {

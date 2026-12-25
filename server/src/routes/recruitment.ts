@@ -1,3 +1,4 @@
+import { ensureAnnualLeave } from '../services/annualLeave';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
@@ -611,6 +612,7 @@ router.post(
         ]
       );
 
+      await ensureAnnualLeave(tx, Math.max(Number(body.hire_date.slice(0, 4)), Number(ts.slice(0, 4))), empRes.insertId);
       await tx.execute(
         `INSERT INTO employee_lifecycle_events (
           employee_id, event_type, from_hotel_id, to_hotel_id, from_position, to_position,

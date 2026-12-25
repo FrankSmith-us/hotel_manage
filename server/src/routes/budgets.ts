@@ -1,3 +1,4 @@
+import { requireOpenPeriod } from '../services/period';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../../db';
@@ -66,6 +67,7 @@ router.put(
     const amount = roundMoney(body.budget_amount);
 
     await db.transaction(async (tx) => {
+      await requireOpenPeriod(tx, body.year_month);
       const existing = await tx.queryOne<{ id: number; budget_amount: number }>(
         'SELECT id, budget_amount FROM store_budgets WHERE hotel_id = ? AND `year_month` = ? AND category = ?',
         [body.hotel_id, body.year_month, body.category]
@@ -268,6 +270,7 @@ router.post(
     await db.transaction(async (tx) => {
       for (let m = 1; m <= 12; m += 1) {
         const ym = `${body.fiscal_year}-${String(m).padStart(2, '0')}`;
+        await requireOpenPeriod(tx, ym);
         const monthAmount = m === 12 ? lastMonth : baseMonthly;
         const existing = await tx.queryOne<{ id: number; budget_amount: number }>(
           'SELECT id, budget_amount FROM store_budgets WHERE hotel_id = ? AND `year_month` = ? AND category = ?',
@@ -332,6 +335,7 @@ router.post(
     const ts = nowIso();
 
     const result = await db.transaction(async (tx) => {
+      for (const month of [body.from_month, body.to_month].sort()) await requireOpenPeriod(tx, month);
       const fromRow = await tx.queryOne<{ id: number; budget_amount: number }>(
         `SELECT id, budget_amount FROM store_budgets
          WHERE hotel_id = ? AND \`year_month\` = ? AND category = ?${tx.forUpdateSuffix()}`,

@@ -65,7 +65,7 @@ export async function archiveEmployeeRecords(
 
   const cashAdvances = userRow
     ? await tx.query<Record<string, unknown>>(
-        `SELECT ca.id, ca.advance_no, ca.purpose, ca.amount, ca.offset_amount, (ca.amount - ca.offset_amount) AS remaining_amount, ca.status, ca.created_at, h.name AS hotel_name
+        `SELECT ca.id, ca.advance_no, ca.purpose, ca.amount, ca.offset_amount, (ca.amount - ca.offset_amount - ca.repaid_amount) AS remaining_amount, ca.status, ca.created_at, h.name AS hotel_name
          FROM cash_advances ca
          JOIN hotels h ON h.id = ca.hotel_id
          WHERE ca.applicant_id = ?
@@ -99,6 +99,14 @@ export async function archiveEmployeeRecords(
     [params.employeeId]
   );
 
+  // Keep a snapshot before clearing future assignments.
+  await tx.execute("UPDATE shift_schedules SET shift_type = 'OFF', notes = ?, updated_at = ? WHERE employee_id = ? AND shift_date > ?",
+    ['离职后取消排班', nowIso(), params.employeeId, params.resignDate]);
+  await tx.execute(
+    `UPDATE shift_swap_requests SET status = 'REJECTED', updated_at = ?
+     WHERE (requester_emp_id = ? OR target_emp_id = ?) AND status IN ('PENDING_TARGET','PENDING_APPROVAL')`,
+    [nowIso(), params.employeeId, params.employeeId]
+  );
   const reimbursementTotal = roundMoney(
     reimbursements.reduce((sum, r) => sum + Number(r.total_amount || 0), 0)
   );

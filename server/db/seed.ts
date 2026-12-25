@@ -60,6 +60,7 @@ export async function seedDatabase(db: DbAdapter, options: { reset?: boolean } =
       'payroll_batches',
       'city_social_security_rules',
       'offboarding_clearance_items',
+      'finance_periods',
       'salary_recoveries',
       'cash_advance_repayments',
       'approval_delegations',

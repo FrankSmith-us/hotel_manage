@@ -1,3 +1,4 @@
+import { PeriodPanel } from '../components/PeriodPanel';
 import React, { useCallback, useEffect, useState } from 'react';
 import { CreditCard, Download, Edit3 } from 'lucide-react';
 import {
@@ -44,6 +45,7 @@ interface BudgetRow {
   budget_amount: number;
   paid_amount: number;
   pending_amount: number;
+  approved_amount: number;
   used_amount: number;
   remaining_amount: number;
   utilization_pct: number;
@@ -63,7 +65,7 @@ export function FinancePayoutPage() {
   const { showToast } = useToast();
   const isFinance = ['HQ_ADMIN', 'FINANCE'].includes(user?.role || '');
 
-  const [tab, setTab] = useState<'payout' | 'budgets' | 'reports'>(isFinance ? 'payout' : 'budgets');
+  const [tab, setTab] = useState<'payout' | 'budgets' | 'reports' | 'periods'>(isFinance ? 'payout' : 'budgets');
   const [yearMonth, setYearMonth] = useState(currentYearMonth());
 
   // Payout Queue
@@ -217,8 +219,11 @@ export function FinancePayoutPage() {
         >
           费用统计分析报表
         </button>
+        {isFinance && <button className={tab === 'periods' ? 'bg-white rounded-xl text-xs px-3 py-2' : 'text-xs px-3 py-2'}
+          onClick={() => setTab('periods')}>银行对账与月结</button>}
       </div>
 
+      {tab === 'periods' && isFinance && yearMonth && <PeriodPanel key={yearMonth} month={yearMonth} />}
       {tab === 'payout' && isFinance && (
         <div className="space-y-3">
           <div className="flex items-center justify-between bg-white p-4 rounded-2xl border border-stone-200">
@@ -289,6 +294,18 @@ export function FinancePayoutPage() {
                       <td className="px-4 py-3">
                         <div className="font-semibold text-stone-900">{q.title}</div>
                         <div className="text-xs text-stone-400 font-mono">{q.claim_no}</div>
+                        <button className="mt-1 text-xs text-red-700" onClick={async () => {
+                          const reason = window.prompt('请输入付款失败或退票原因，提交后由申请人更正账户');
+                          if (!reason?.trim()) return;
+                          try {
+                            await apiFetch(`/api/reimbursements/${q.id}/payment-failed`, {
+                              method: 'POST', body: JSON.stringify({ reason }),
+                            });
+                            setSelectedIds(ids => ids.filter(id => id !== q.id));
+                            await loadData();
+                            showToast('已登记付款失败');
+                          } catch (err) { showToast(err instanceof Error ? err.message : '登记失败', 'error'); }
+                        }}>登记付款失败</button>
                       </td>
                       <td className="px-4 py-3">
                         <div>{q.hotel_name}</div>
@@ -353,6 +370,7 @@ export function FinancePayoutPage() {
                   </td>
                   <td className="px-4 py-3 text-right tabular-nums text-stone-700">
                     {formatMoney(b.used_amount)}
+                    <div className="text-xs text-stone-500">审批中 {formatMoney(b.pending_amount - b.approved_amount)} · 待付 {formatMoney(b.approved_amount)} · 已付 {formatMoney(b.paid_amount)}</div>
                   </td>
                   <td
                     className={`px-4 py-3 text-right tabular-nums font-semibold ${

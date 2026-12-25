@@ -572,6 +572,13 @@ CREATE TABLE IF NOT EXISTS budget_change_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_budget_logs_hotel_ym ON budget_change_logs(hotel_id, `year_month`);
 
+CREATE TABLE IF NOT EXISTS finance_periods (
+  period_month VARCHAR(7) PRIMARY KEY,
+  statement_json TEXT NULL,
+  closed_at VARCHAR(32) NULL,
+  operator_id BIGINT NULL
+);
+
 CREATE TABLE IF NOT EXISTS salary_recoveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   advance_id BIGINT NOT NULL,

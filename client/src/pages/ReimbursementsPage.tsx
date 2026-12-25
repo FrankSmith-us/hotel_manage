@@ -22,6 +22,8 @@ import { useAuth } from '../lib/auth';
 import { ACTION_LABEL_MAP, currentYearMonth, EXPENSE_CATEGORIES, formatMoney, todayStr } from '../lib/format';
 
 interface ReimbursementRow {
+  applicant_id: number;
+  payment_fail_reason?: string;
   id: number;
   claim_no: string;
   title: string;
@@ -1419,6 +1421,35 @@ export function ReimbursementsPage() {
               }}
             />
 
+            {detail.claim.status === 'PAYMENT_FAILED' && (
+              <div className="rounded-xl bg-rose-50 p-4 space-y-3">
+                <p className="text-rose-800">付款失败 · {detail.claim.payment_fail_reason}</p>
+                {detail.claim.applicant_id === user?.id && (
+                  <form className="space-y-2" onSubmit={async e => {
+                    e.preventDefault();
+                    const values = new FormData(e.currentTarget);
+                    setActing(true);
+                    try {
+                      await apiFetch(`/api/reimbursements/${detail.claim.id}/payee`, {
+                        method: 'PATCH', body: JSON.stringify({
+                          payment_type: detail.claim.payment_type, payee_name: detail.claim.payee_name,
+                          payee_bank: values.get('bank'), payee_account: values.get('account'),
+                        }),
+                      });
+                      setDetail(null);
+                      await loadList();
+                      showToast('已更正收款账户，等待财务重新付款');
+                    } catch (err) { showToast(err instanceof Error ? err.message : '更正失败', 'error'); }
+                    finally { setActing(false); }
+                  }}>
+                    <p>收款人 · {detail.claim.payee_name}</p>
+                    <label className="block">开户行 <input className="border rounded p-2" name="bank" required minLength={2} defaultValue={detail.claim.payee_bank || ''} /></label>
+                    <label className="block">收款账号 <input className="border rounded p-2" name="account" required minLength={6} autoComplete="off" /></label>
+                    <button className="rounded-lg bg-brand-600 text-white px-4 py-2" disabled={acting}>更正并重新申请付款</button>
+                  </form>
+                )}
+              </div>
+            )}
             {/* Context Actions */}
             {(detail.permissions.canApprove ||
               detail.permissions.canPay ||

@@ -1,3 +1,4 @@
+import { DbQueryRunner } from '../../db/adapter';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../../db';
@@ -18,6 +19,28 @@ import { addDays, generateCode, getMondayOfCurrentWeek, isoDateSchema, nowIso } 
 
 const router = Router();
 router.use(authenticate);
+
+async function candidates(db: DbQueryRunner, shiftId: number, exclude: number, locking = false) {
+  const cert = BUSINESS_RULES.healthCert.requiredDeptCategories;
+  return db.query<{ id: number; name: string; position: string }>(
+    `SELECT e.id, e.name, e.position FROM shift_schedules s
+     JOIN employees orig ON orig.id = s.employee_id
+     JOIN employees e ON e.hotel_id = s.home_hotel_id AND e.department_id = orig.department_id
+     JOIN departments d ON d.id = e.department_id
+     WHERE s.id = ? AND e.id <> s.employee_id AND e.id <> ? AND s.shift_type <> 'OFF'
+       AND e.status IN ('ACTIVE','PROBATION') AND e.hire_date <= s.shift_date
+       AND (d.category NOT IN (${cert.map(() => '?').join(',')}) OR e.health_cert_expiry >= s.shift_date)
+       AND EXISTS (SELECT 1 FROM leave_requests l WHERE l.employee_id = s.employee_id AND l.status = 'APPROVED'
+         AND l.leave_type <> 'OVERTIME' AND s.shift_date BETWEEN l.start_date AND l.end_date)
+       AND NOT EXISTS (SELECT 1 FROM shift_schedules t WHERE t.employee_id = e.id AND t.shift_date = s.shift_date AND t.shift_type <> 'OFF')
+       AND NOT EXISTS (SELECT 1 FROM leave_requests l WHERE l.employee_id = e.id AND l.status IN ('APPROVED','PENDING_APPROVAL')
+         AND s.shift_date BETWEEN l.start_date AND l.end_date)
+       AND NOT EXISTS (SELECT 1 FROM overtime_requests o WHERE o.employee_id = e.id AND o.overtime_date = s.shift_date
+         AND o.status IN ('APPROVED','PENDING_APPROVAL'))
+     ORDER BY CASE WHEN e.position = orig.position THEN 0 ELSE 1 END, e.id${locking ? db.forUpdateSuffix() : ''}`,
+    [shiftId, exclude, ...cert]
+  );
+}
 
 router.get(
   '/',
@@ -66,6 +89,7 @@ router.get(
       position: string;
       shift_date: string;
       shift_type: string;
+      needs_cover: number;
       is_cross_store: number;
       notes: string | null;
     }>(
@@ -83,6 +107,14 @@ router.get(
       [weekStart, weekEnd, hotelId, hotelId]
     );
 
+    const replacements: Record<number, Awaited<ReturnType<typeof candidates>>> = {};
+    if (['HQ_ADMIN', 'HR_MANAGER', 'STORE_MANAGER', 'REGIONAL_MANAGER'].includes(req.user!.role)) {
+      for (const shift of shifts) {
+        if (shift.needs_cover && shift.home_hotel_id === hotelId) {
+          replacements[shift.id] = await candidates(db, shift.id, req.user!.role === 'STORE_MANAGER' ? req.user!.employee_id || 0 : 0);
+        }
+      }
+    }
     const publication = await db.queryOne(
       'SELECT * FROM schedule_publications WHERE hotel_id = ? AND week_start = ?',
       [hotelId, weekStart]
@@ -98,6 +130,7 @@ router.get(
       dates,
       employees,
       shifts,
+      replacements,
       publication: publication || { hotel_id: hotelId, week_start: weekStart, status: 'DRAFT' },
       definitions,
     });
@@ -109,6 +142,7 @@ const assignSchema = z.object({
   assignments: z
     .array(
       z.object({
+        cover_id: z.number().int().positive().optional(),
         employee_id: z.number().int().positive(),
         shift_date: isoDateSchema,
         shift_type: z.enum(['MORNING', 'AFTERNOON', 'EVENING', 'NIGHT', 'OFF']),
@@ -140,7 +174,7 @@ router.put(
           `SELECT e.id, e.name, e.hotel_id, e.health_cert_expiry, d.category AS dept_category
            FROM employees e
            JOIN departments d ON d.id = e.department_id
-           WHERE e.id = ?`,
+           WHERE e.id = ? AND e.status IN ('ACTIVE', 'PROBATION')${tx.forUpdateSuffix()}`,
           [item.employee_id]
         );
         if (!emp) throw new AppError(404, `员工 ${item.employee_id} 不存在`);
@@ -191,6 +225,22 @@ router.put(
         }
 
         const assignedHotelId = item.assigned_hotel_id ?? emp.hotel_id;
+        if (item.cover_id) {
+          if (body.assignments.length !== 1) throw new AppError(400, '每次仅能确认一个替班');
+          const source = await tx.queryOne<{ employee_id: number }>(
+            `SELECT employee_id FROM shift_schedules WHERE id = ? AND home_hotel_id = ?
+              AND assigned_hotel_id = ? AND shift_date = ? AND shift_type = ? AND shift_type <> 'OFF'${tx.forUpdateSuffix()}`,
+            [item.cover_id, emp.hotel_id, assignedHotelId, item.shift_date, item.shift_type]
+          );
+          if (!source || !(await candidates(tx, item.cover_id, 0, true)).some(c => c.id === item.employee_id)) {
+            throw new AppError(409, '班次或候选人状态已变更，请刷新排班');
+          }
+          await tx.execute(
+            "UPDATE shift_schedules SET shift_type = 'OFF', notes = ?, updated_at = ? WHERE id = ?",
+            [`请假，原班次 ${item.shift_type} 由 ${emp.name} 替班`, ts, item.cover_id]
+          );
+          item.notes = `替班，原员工编号 ${source.employee_id}`;
+        }
         const isCrossStore = assignedHotelId !== emp.hotel_id ? 1 : 0;
         if (isCrossStore) {
           const targetHotel = await tx.queryOne<{ id: number; region_id: number; status: string }>(
@@ -332,10 +382,13 @@ router.post(
     const db = getDb();
     const ts = nowIso();
     const nextStatus = body.action === 'LOCK' ? 'LOCKED' : 'PUBLISHED';
-    const existing = await db.queryOne<{ id: number }>(
-      'SELECT id FROM schedule_publications WHERE hotel_id = ? AND week_start = ?',
+    const existing = await db.queryOne<{ id: number; status: string }>(
+      'SELECT id, status FROM schedule_publications WHERE hotel_id = ? AND week_start = ?',
       [body.hotel_id, body.week_start]
     );
+    if (existing?.status === 'LOCKED' && body.action !== 'UNLOCK') {
+      throw new AppError(409, '该周已锁定，请先由总部解锁');
+    }
     if (existing) {
       await db.execute(
         `UPDATE schedule_publications
@@ -545,6 +598,19 @@ router.post(
       if (action === 'REJECT') {
         await tx.execute(`UPDATE shift_swap_requests SET status = 'REJECTED', updated_at = ? WHERE id = ?`, [ts, id]);
       } else {
+        for (const [empId, date] of [[swap.requester_emp_id, swap.requester_shift_date],
+          [swap.target_emp_id, swap.target_shift_date]] as const) {
+          const monday = addDays(date, -((new Date(date + 'T00:00:00Z').getUTCDay() + 6) % 7));
+          const locked = await tx.queryOne(
+            "SELECT id FROM schedule_publications WHERE hotel_id = ? AND week_start = ? AND status = 'LOCKED'",
+            [swap.hotel_id, monday]
+          );
+          const conflict = await tx.queryOne(
+            `SELECT id FROM leave_requests WHERE employee_id = ? AND status = 'APPROVED'
+             AND leave_type <> 'OVERTIME' AND ? BETWEEN start_date AND end_date`, [empId, date]
+          );
+          if (locked || conflict) throw new AppError(409, '周排班已锁定或员工已请假，无法换班');
+        }
         const s1 = await tx.queryOne<{ id: number; shift_type: string }>(
           'SELECT id, shift_type FROM shift_schedules WHERE employee_id = ? AND shift_date = ?',
           [swap.requester_emp_id, swap.requester_shift_date]

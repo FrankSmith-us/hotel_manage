@@ -656,7 +656,7 @@ export async function getAvailableAdvanceBalance(
     `SELECT COALESCE(SUM(offset_amount), 0) AS reserved
      FROM reimbursements
      WHERE cash_advance_id = ?
-       AND status IN ('PENDING_APPROVAL', 'RETURNED', 'APPROVED')
+       AND status IN ('PENDING_APPROVAL', 'RETURNED', 'APPROVED', 'PAYMENT_FAILED')
        ${excludeSql}`,
     params
   );

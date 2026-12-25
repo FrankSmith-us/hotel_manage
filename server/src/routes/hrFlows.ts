@@ -1,3 +1,4 @@
+import { ensureAnnualLeave } from '../services/annualLeave';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
@@ -450,6 +451,7 @@ router.post(
         ]
       );
 
+      await ensureAnnualLeave(tx, Math.max(Number(hireDate.slice(0, 4)), Number(ts.slice(0, 4))), insEmp.insertId);
       await tx.execute(
         `INSERT INTO employee_lifecycle_events (
           employee_id, event_type, from_hotel_id, to_hotel_id, from_position, to_position,
@@ -625,8 +627,8 @@ router.get(
       // Check unsettled cash advances for this employee
       const empUser = await db.queryOne<{ id: number }>('SELECT id FROM users WHERE employee_id = ?', [r.employee_id]);
       const unsettledAdv = empUser
-        ? await db.queryOne<{ cnt: number }>(
-            `SELECT COUNT(*) AS cnt FROM cash_advances WHERE applicant_id = ? AND status = 'DISBURSED' AND (amount - offset_amount) > 0`,
+        ? await db.queryOne<{ cnt: number; total: number }>(
+            `SELECT COUNT(*) AS cnt, SUM(amount - offset_amount - repaid_amount) AS total FROM cash_advances WHERE applicant_id = ? AND status = 'DISBURSED' AND amount > offset_amount + repaid_amount`,
             [empUser.id]
           )
         : null;
@@ -639,11 +641,12 @@ router.get(
       result.push({
         ...r,
         checklist: parseJsonSafe<Record<string, boolean>>(r.checklist_json, {}),
+        unsettled_advance_amount: roundMoney(Number(unsettledAdv?.total || 0)),
         unsettled_advances: Number(unsettledAdv?.cnt || 0),
         clearance_items: clearanceItems,
         steps,
         canApprove,
-        canComplete,
+        canComplete: canComplete && clearanceItems.every(item => item.status === 'CLEARED'),
         canClear,
         status_detail: buildStatusDetail({
           bizType: 'OFFBOARDING',
@@ -724,6 +727,11 @@ router.post(
 
     let handoverToUserId: number | null = null;
     if (body.handover_to_employee_id) {
+      if (body.handover_to_employee_id === emp.id) throw new AppError(400, '不能指定离职员工本人接收交接');
+      const recipient = await db.queryOne(
+        "SELECT id FROM employees WHERE id = ? AND status IN ('ACTIVE','PROBATION')", [body.handover_to_employee_id]
+      );
+      if (!recipient) throw new AppError(400, '交接人已经离职或不存在');
       const hu = await db.queryOne<{ id: number }>('SELECT id FROM users WHERE employee_id = ?', [body.handover_to_employee_id]);
       handoverToUserId = hu?.id ?? null;
     }
@@ -968,14 +976,21 @@ router.post(
       throw new AppError(403, '无权操作其他门店离职清查');
     }
 
-    const item = await db.queryOne<{ id: number; item_key: string }>(
-      'SELECT id, item_key FROM offboarding_clearance_items WHERE id = ? AND offboarding_id = ?',
+    const item = await db.queryOne<{ id: number; item_key: string; department_role: string }>(
+      'SELECT id, item_key, department_role FROM offboarding_clearance_items WHERE id = ? AND offboarding_id = ?',
       [itemId, id]
     );
     if (!item) throw new AppError(404, '清查项不存在');
+    if (req.user!.role !== 'HQ_ADMIN' && item.department_role !== req.user!.role) {
+      throw new AppError(403, '请由对应清查岗位确认');
+    }
 
     const ts = nowIso();
     await db.transaction(async (tx) => {
+      const current = await tx.queryOne<{ status: string }>(
+        `SELECT status FROM offboarding_requests WHERE id = ?${tx.forUpdateSuffix()}`, [id]
+      );
+      if (current?.status !== 'APPROVED') throw new AppError(409, '仅审批通过且未办结的申请可以清查');
       if (item.item_key === 'ADVANCE_SETTLE' && body.status === 'CLEARED') {
         const empUser = await tx.queryOne<{ id: number }>('SELECT id FROM users WHERE employee_id = ?', [off.employee_id]);
         let unsettled = 0;
@@ -1060,11 +1075,11 @@ router.post(
 
     const blockedItem = await db.queryOne<{ id: number; item_label: string }>(
       `SELECT id, item_label FROM offboarding_clearance_items
-       WHERE offboarding_id = ? AND status = 'BLOCKED' LIMIT 1`,
+       WHERE offboarding_id = ? AND status <> 'CLEARED' LIMIT 1`,
       [id]
     );
     if (blockedItem) {
-      throw new AppError(400, `存在未解除阻塞的离职清查项：${blockedItem.item_label}`);
+      throw new AppError(400, `存在未完成的离职清查项：${blockedItem.item_label}`);
     }
 
     const empUser = await db.queryOne<{ id: number }>('SELECT id FROM users WHERE employee_id = ?', [off.employee_id]);
@@ -1075,7 +1090,7 @@ router.post(
         [empUser.id]
       );
       const unsettled = roundMoney(Number(advRow?.total || 0));
-      if (unsettled > 0 && !body.allow_salary_deduct && off.settlement_status !== 'SALARY_DEDUCT') {
+      if (unsettled > 0 && off.settlement_status !== 'SALARY_DEDUCT') {
         throw new AppError(400, `员工尚有未结清借款 ¥${unsettled.toFixed(2)}，请先清账或勾选离职薪资扣回`);
       }
     }
@@ -1084,11 +1099,9 @@ router.post(
     if (body.schedule_for_effective_date && off.last_working_date > todayStr()) {
       await db.execute(
         `UPDATE offboarding_requests
-         SET scheduled_execute = 1,
-             settlement_status = CASE WHEN ? = 1 THEN 'SALARY_DEDUCT' ELSE settlement_status END,
-             updated_at = ?
-         WHERE id = ?`,
-        [body.allow_salary_deduct ? 1 : 0, ts, id]
+         SET scheduled_execute = 1, updated_at = ?
+         WHERE id = ? AND status = 'APPROVED'`,
+        [ts, id]
       );
       res.json({ ok: true, scheduled: true, last_working_date: off.last_working_date });
       return;
@@ -1098,7 +1111,7 @@ router.post(
       return completeOffboardingTx(tx, off, user, {
         checklist: body.checklist,
         settlementStatus:
-          body.allow_salary_deduct || off.settlement_status === 'SALARY_DEDUCT' ? 'SALARY_DEDUCT' : 'SETTLED',
+          off.settlement_status === 'SALARY_DEDUCT' ? 'SALARY_DEDUCT' : 'SETTLED',
       });
     });
 

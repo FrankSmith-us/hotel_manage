@@ -1,3 +1,4 @@
+import { ensureAnnualLeave } from '../services/annualLeave';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../../db';
@@ -10,7 +11,6 @@ import {
   requireRoles,
 } from '../middleware/auth';
 import { logApprovalAction } from '../services/auditService';
-import { archiveEmployeeRecords } from '../services/archiveService';
 import { reassignPendingSteps } from '../services/workflowEngine';
 import { addDays, isoDateSchema, nowIso, randomTokenSuffix, todayStr } from '../utils/numbers';
 
@@ -285,6 +285,7 @@ router.post(
         ]
       );
 
+      await ensureAnnualLeave(tx, Math.max(Number(body.hire_date.slice(0, 4)), Number(ts.slice(0, 4))), insertRes.insertId);
       await tx.execute(
         `INSERT INTO employee_lifecycle_events (
           employee_id, event_type, from_hotel_id, to_hotel_id, from_position, to_position,
@@ -390,7 +391,7 @@ router.put(
 );
 
 const lifecycleSchema = z.object({
-  event_type: z.enum(['CONFIRM', 'TRANSFER', 'PROMOTE', 'RESIGN']),
+  event_type: z.enum(['CONFIRM', 'TRANSFER', 'PROMOTE']),
   to_hotel_id: z.number().int().positive().optional(),
   to_department_id: z.number().int().positive().optional(),
   to_position: z.string().min(1).optional(),
@@ -455,26 +456,18 @@ router.post(
       }
     } else if (body.event_type === 'PROMOTE') {
       newPos = body.to_position ?? emp.position;
-    } else if (body.event_type === 'RESIGN') {
-      newStatus = 'RESIGNED';
     }
 
     await db.transaction(async (tx) => {
       await tx.execute(
         `UPDATE employees
          SET hotel_id = ?, department_id = ?, position = ?, status = ?, base_salary = ?,
-             resign_date = CASE WHEN ? = 'RESIGN' THEN ? ELSE resign_date END, updated_at = ?
+             updated_at = ?
          WHERE id = ?`,
-        [newHotelId, newDeptId, newPos, newStatus, newSalary, body.event_type, body.effective_date, ts, id]
+        [newHotelId, newDeptId, newPos, newStatus, newSalary, ts, id]
       );
 
-      if (body.event_type === 'RESIGN') {
-        const empUsers = await tx.query<{ id: number }>('SELECT id FROM users WHERE employee_id = ? AND is_active = 1', [id]);
-        await tx.execute('UPDATE users SET is_active = 0 WHERE employee_id = ?', [id]);
-        for (const u of empUsers) {
-          await reassignPendingSteps(tx, u.id);
-        }
-      } else if (body.event_type === 'TRANSFER') {
+      if (body.event_type === 'TRANSFER') {
         const empUsers = await tx.query<{ id: number }>('SELECT id FROM users WHERE employee_id = ? AND is_active = 1', [id]);
         const targetHotel = await tx.queryOne<{ region_id: number }>('SELECT region_id FROM hotels WHERE id = ?', [
           newHotelId,
@@ -496,15 +489,6 @@ router.post(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, body.event_type, emp.hotel_id, newHotelId, emp.position, newPos, body.effective_date, body.reason, user.id, ts]
       );
-
-      if (body.event_type === 'RESIGN') {
-        await archiveEmployeeRecords(tx, {
-          employeeId: id,
-          resignDate: body.effective_date,
-          resignReason: body.reason,
-          operator: user,
-        });
-      }
 
       if (body.base_salary !== undefined && Number(body.base_salary) !== Number(emp.base_salary)) {
         await logApprovalAction(tx, {
