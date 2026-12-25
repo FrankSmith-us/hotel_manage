@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { Navigate, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Building2,
   CalendarClock,
@@ -85,6 +85,12 @@ const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
+export function canVisit(path: string, role: string) {
+  const route = path.toLowerCase().replace(/\/+$/, '') || '/';
+  const item = NAV_GROUPS.flatMap(group => group.items).find(item => item.to === route);
+  return !!item && (!item.roles || item.roles.includes(role));
+}
+
 export function Layout({ children }: { children: React.ReactNode }) {
   const { user, demoAccounts, demoSwitchEnabled, switchDemoAccount, logout } = useAuth();
   const { showToast } = useToast();
@@ -156,6 +162,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
     navigate('/');
   };
 
+  if (!canVisit(location.pathname, user?.role || '')) return <Navigate to="/" replace />;
+
   return (
     <div className="min-h-screen flex bg-[#F8F7F4] text-stone-900">
       {/* Sidebar */}
@@ -184,7 +192,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
           {NAV_GROUPS.map((group) => {
-            const visibleItems = group.items.filter((item) => !item.roles || item.roles.includes(user?.role || ''));
+            const visibleItems = group.items.filter(item => canVisit(item.to, user?.role || ''));
             if (visibleItems.length === 0) return null;
             return (
               <div key={group.label}>

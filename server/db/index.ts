@@ -1,10 +1,11 @@
+import { serverRoot } from '../src/config/paths';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { DbAdapter } from './adapter';
 import { MysqlAdapter } from './mysqlAdapter';
 import { SqliteAdapter } from './sqliteAdapter';
 
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+dotenv.config({ path: path.resolve(serverRoot, '../.env') });
 
 export function isDemoMode(): boolean {
   return process.argv.includes('--demo');
@@ -16,7 +17,7 @@ export function createDbAdapterFromEnv(): DbAdapter {
   const client = isDemoMode() ? 'sqlite' : (process.env.DB_CLIENT || 'mysql').toLowerCase();
   if (client === 'sqlite') {
     const sqlitePath = process.env.SQLITE_PATH || './data/hotel_manage.db';
-    const resolved = sqlitePath === ':memory:' ? ':memory:' : path.resolve(__dirname, '..', sqlitePath);
+    const resolved = sqlitePath === ':memory:' ? ':memory:' : path.resolve(serverRoot, sqlitePath);
     return new SqliteAdapter(resolved);
   }
   return new MysqlAdapter({

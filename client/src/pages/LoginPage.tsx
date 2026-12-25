@@ -6,8 +6,8 @@ import { useToast } from '../components/Toast';
 export function LoginPage() {
   const { login, switchDemoAccount, demoAccounts, demoSwitchEnabled } = useAuth();
   const { showToast } = useToast();
-  const [username, setUsername] = useState('mgr_sh');
-  const [password, setPassword] = useState('Hotel@2026');
+  const [username, setUsername] = useState(demoSwitchEnabled ? 'mgr_sh' : '');
+  const [password, setPassword] = useState(demoSwitchEnabled ? 'Hotel@2026' : '');
   const [demoQuery, setDemoQuery] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -92,9 +92,11 @@ export function LoginPage() {
               <KeyRound className="w-5 h-5 text-brand-600" />
               <span>员工账号登录</span>
             </div>
-            <p className="text-xs text-stone-500 mb-5">
-              演示环境所有账号默认密码：<code className="px-1.5 py-0.5 bg-stone-100 rounded text-stone-800 font-mono">Hotel@2026</code>
-            </p>
+            {demoSwitchEnabled && (
+              <p className="text-xs text-stone-500 mb-5">
+                演示环境所有账号默认密码：<code className="px-1.5 py-0.5 bg-stone-100 rounded text-stone-800 font-mono">Hotel@2026</code>
+              </p>
+            )}
 
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
@@ -104,7 +106,7 @@ export function LoginPage() {
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
-                  placeholder="请输入用户名，如 mgr_sh"
+                  placeholder="请输入用户名"
                   required
                 />
               </div>

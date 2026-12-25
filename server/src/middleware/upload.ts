@@ -1,9 +1,10 @@
+import { serverRoot } from '../config/paths';
 import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import { AppError } from './auth';
 
-export const UPLOADS_DIR = path.resolve(__dirname, '../../uploads');
+export const UPLOADS_DIR = path.resolve(serverRoot, 'uploads');
 if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }

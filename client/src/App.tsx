@@ -32,7 +32,7 @@ function AppRoutes() {
   }
 
   return (
-    <Layout>
+    <Layout key={user.id}>
       <Routes>
         <Route path="/" element={<DashboardPage />} />
         <Route path="/organization" element={<OrganizationPage />} />

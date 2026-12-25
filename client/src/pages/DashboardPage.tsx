@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { canVisit } from '../components/Layout';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -130,6 +131,7 @@ export function DashboardPage() {
   const [searchParams] = useSearchParams();
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
   const [trackTab, setTrackTab] = useState<'mine' | 'handled'>('mine');
 
   const scrollToSection = (id: string) => {
@@ -141,8 +143,9 @@ export function DashboardPage() {
     setLoading(true);
     apiFetch<DashboardSummary>('/api/dashboard/summary')
       .then(setData)
+      .catch(() => setData(null))
       .finally(() => setLoading(false));
-  }, [user?.id]);
+  }, [user?.id, attempt]);
 
   useEffect(() => {
     if (loading || !data) return;
@@ -152,6 +155,14 @@ export function DashboardPage() {
     }
   }, [loading, data, searchParams]);
 
+  if (!loading && !data) {
+    return (
+      <div className="py-16 text-center text-sm text-stone-600">
+        工作台加载失败，请检查网络连接。
+        <button className="ml-3 text-brand-700 underline" onClick={() => setAttempt(n => n + 1)}>重新加载</button>
+      </div>
+    );
+  }
   if (loading || !data) {
     return <div className="py-16 text-center text-sm text-stone-500">正在加载运营工作台数据...</div>;
   }
@@ -224,7 +235,7 @@ export function DashboardPage() {
           subtitle={`预算执行率 ${data.kpis.budgetExecutionPct}%（预算 ${formatMoney(data.kpis.monthlyBudget)}）`}
           icon={<Wallet className="w-5 h-5" />}
           accent="emerald"
-          onClick={() => navigate('/finance')}
+          onClick={canVisit('/finance', user?.role || '') ? () => navigate('/finance') : undefined}
         />
         <KpiCard
           title="证照与合同到期预警"

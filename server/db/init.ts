@@ -1,3 +1,4 @@
+import { serverRoot } from '../src/config/paths';
 import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
@@ -5,13 +6,13 @@ import { DbAdapter } from './adapter';
 import { createDbAdapterFromEnv, isDemoMode } from './index';
 import { ensureMysqlDatabase } from './mysqlAdapter';
 
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+dotenv.config({ path: path.resolve(serverRoot, '../.env') });
 
 export async function initSchema(db: DbAdapter): Promise<void> {
   const schemaFile =
     db.dialect === 'mysql'
-      ? path.resolve(__dirname, 'mysql/schema.sql')
-      : path.resolve(__dirname, 'sqlite/schema.sql');
+      ? path.resolve(serverRoot, 'db/mysql/schema.sql')
+      : path.resolve(serverRoot, 'db/sqlite/schema.sql');
   const sql = fs.readFileSync(schemaFile, 'utf8');
   await db.execScript(sql);
 

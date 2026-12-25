@@ -1,3 +1,4 @@
+import { serverRoot } from '../src/config/paths';
 import path from 'node:path';
 import bcrypt from 'bcryptjs';
 import dotenv from 'dotenv';
@@ -26,7 +27,7 @@ import {
 } from '../src/services/workflowEngine';
 import { UserRole } from '../src/types';
 
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+dotenv.config({ path: path.resolve(serverRoot, '../.env') });
 
 export async function seedDatabase(db: DbAdapter, options: { reset?: boolean } = {}): Promise<void> {
   const existingRegions = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM regions');

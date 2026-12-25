@@ -1,3 +1,4 @@
+import { serverRoot } from './config/paths';
 import fs from 'node:fs';
 import path from 'node:path';
 import cors from 'cors';
@@ -85,7 +86,7 @@ export function createApp() {
       res.sendFile(resolved);
     })
   );
-  app.use('/seed-assets', express.static(path.resolve(__dirname, '../seed-assets')));
+  app.use('/seed-assets', express.static(path.resolve(serverRoot, 'seed-assets')));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'yueqi-hotel-ops', db: getDb().dialect });
@@ -112,7 +113,7 @@ export function createApp() {
   app.use('/api/reports', reportsRouter);
 
   // Serve built frontend in production if present
-  const clientDist = path.resolve(__dirname, '../../client/dist');
+  const clientDist = path.resolve(serverRoot, '../client/dist');
   if (fs.existsSync(clientDist)) {
     app.use(express.static(clientDist));
     app.get('*', (req, res, next) => {

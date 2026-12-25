@@ -1,7 +1,8 @@
+import { serverRoot } from './paths';
 import path from 'node:path';
 import dotenv from 'dotenv';
 
-dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+dotenv.config({ path: path.resolve(serverRoot, '../.env') });
 
 const isDemoMode = process.argv.includes('--demo');
 if (isDemoMode) {

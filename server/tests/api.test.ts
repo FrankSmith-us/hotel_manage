@@ -75,14 +75,31 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     await closeDb();
   });
 
-  it('MySQL and SQLite schemas define identical 53 tables', () => {
+  it('MySQL and SQLite schemas define identical tables', () => {
     const mysqlSql = fs.readFileSync(path.resolve(__dirname, '../db/mysql/schema.sql'), 'utf8');
     const sqliteSql = fs.readFileSync(path.resolve(__dirname, '../db/sqlite/schema.sql'), 'utf8');
     const extractTables = (sql: string) =>
       Array.from(sql.matchAll(/CREATE TABLE IF NOT EXISTS\s+([a-z_]+)/gi)).map((m) => m[1]).sort();
     const mysqlTables = extractTables(mysqlSql);
     const sqliteTables = extractTables(sqliteSql);
-    assert.equal(mysqlTables.length, 53);
+    // Guard against dropping a core table in both schemas while allowing new modules.
+    const coreTables = [
+      'annual_budgets', 'approval_delegations', 'approval_logs', 'approval_steps',
+      'attendance_corrections', 'attendance_records', 'budget_change_logs', 'candidates',
+      'cash_advance_repayments', 'cash_advances', 'cities', 'city_social_security_rules',
+      'contract_renewals', 'departments', 'dept_templates', 'districts',
+      'employee_archives', 'employee_change_requests', 'employee_lifecycle_events', 'employees',
+      'headcount_requests', 'holiday_calendar', 'hotel_closure_requests', 'hotel_staffing_plans',
+      'hotels', 'job_positions', 'leave_balances', 'leave_requests',
+      'master_data_audit_logs', 'master_data_sequences', 'master_dict_items', 'notifications',
+      'offboarding_clearance_items', 'offboarding_requests', 'onboarding_requests', 'overtime_requests',
+      'payee_accounts', 'payroll_batches', 'payroll_records', 'petty_cash_funds',
+      'petty_cash_ledger', 'regions', 'reimbursement_allocations', 'reimbursement_items',
+      'reimbursements', 'schedule_publications', 'shift_definitions', 'shift_schedules',
+      'shift_swap_requests', 'store_budgets', 'suppliers', 'users',
+      'vendor_payments',
+    ];
+    for (const table of coreTables) assert.ok(mysqlTables.includes(table), table);
     assert.deepEqual(mysqlTables, sqliteTables);
   });
 
