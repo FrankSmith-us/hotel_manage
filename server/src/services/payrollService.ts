@@ -1,3 +1,4 @@
+import { pendingRecoveries } from './salaryRecovery';
 import { DbQueryRunner } from '../../db/adapter';
 import { BUSINESS_RULES } from '../config/businessRules';
 import { nowIso, roundMoney } from '../utils/numbers';
@@ -147,6 +148,7 @@ export async function calculateMonthlyPayroll(
   for (const emp of employees) {
     const existing = await db.queryOne<{
       id: number;
+      batch_id: number | null;
       status: string;
       performance_bonus: number;
       other_allowance: number;
@@ -154,12 +156,12 @@ export async function calculateMonthlyPayroll(
       other_deduction: number;
       notes: string | null;
     }>(
-      `SELECT id, status, performance_bonus, other_allowance, advance_deduction, other_deduction, notes
-       FROM payroll_records WHERE \`year_month\` = ? AND employee_id = ?`,
+      `SELECT id, batch_id, status, performance_bonus, other_allowance, advance_deduction, other_deduction, notes
+       FROM payroll_records WHERE \`year_month\` = ? AND employee_id = ?${db.forUpdateSuffix()}`,
       [params.yearMonth, emp.id]
     );
 
-    if (existing && (existing.status === 'CONFIRMED' || existing.status === 'PAID')) {
+    if (existing && (existing.batch_id || existing.status === 'CONFIRMED' || existing.status === 'PAID')) {
       skippedConfirmedCount++;
       continue;
     }
@@ -172,26 +174,22 @@ export async function calculateMonthlyPayroll(
     const effEndMs = Date.parse(`${effEnd}T00:00:00Z`);
     const proratedDays = effEndMs >= effStartMs ? Math.round((effEndMs - effStartMs) / 86_400_000) + 1 : 0;
 
-    // Count night shifts in this month: prefer attendance_records if present, else shift_schedules
-    const attStats = await db.queryOne<{ total_cnt: number; night_cnt: number }>(
-      `SELECT COUNT(*) AS total_cnt,
-              COALESCE(SUM(CASE WHEN is_night_shift = 1 THEN 1 ELSE 0 END), 0) AS night_cnt
-       FROM attendance_records
-       WHERE employee_id = ? AND attendance_date >= ? AND attendance_date <= ?`,
-      [emp.id, monthStart, monthEnd]
+    // Actual attendance overrides the schedule only for the same day.
+    const nights = await db.queryOne<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM (
+         SELECT attendance_date AS work_day FROM attendance_records
+         WHERE employee_id = ? AND is_night_shift = 1 AND attendance_date BETWEEN ? AND ?
+         UNION
+         SELECT s.shift_date FROM shift_schedules s
+         WHERE s.employee_id = ? AND s.shift_type = 'NIGHT' AND s.shift_date BETWEEN ? AND ?
+           AND NOT EXISTS (SELECT 1 FROM attendance_records a
+             WHERE a.employee_id = s.employee_id AND a.attendance_date = s.shift_date)
+           AND NOT EXISTS (SELECT 1 FROM leave_requests l
+             WHERE l.employee_id = s.employee_id AND l.status = 'APPROVED' AND l.leave_type <> 'OVERTIME'
+             AND s.shift_date BETWEEN l.start_date AND l.end_date)
+       ) night_days`, [emp.id, effStart, effEnd, emp.id, effStart, effEnd]
     );
-    let nightShifts = 0;
-    if (attStats && Number(attStats.total_cnt) > 0) {
-      nightShifts = Number(attStats.night_cnt || 0);
-    } else {
-      const nightRow = await db.queryOne<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt
-         FROM shift_schedules
-         WHERE employee_id = ? AND shift_type = 'NIGHT' AND shift_date >= ? AND shift_date <= ?`,
-        [emp.id, monthStart, monthEnd]
-      );
-      nightShifts = Number(nightRow?.cnt || 0);
-    }
+    const nightShifts = Number(nights?.cnt || 0);
 
     // Approved leave & overtime in this month (prorate cross-month leave days by overlap)
     const leaves = await db.query<{
@@ -264,7 +262,7 @@ export async function calculateMonthlyPayroll(
     const leaveDeduction = roundMoney((baseAfterProbation / BUSINESS_RULES.payroll.workingDaysPerMonth) * leaveDeductionDays);
     const performanceBonus = existing ? roundMoney(Number(existing.performance_bonus || 0)) : 0;
     const otherAllowance = existing ? roundMoney(Number(existing.other_allowance || 0)) : 0;
-    const advanceDeduction = existing ? roundMoney(Number(existing.advance_deduction || 0)) : 0;
+    const { total: advanceDeduction } = await pendingRecoveries(db, emp.id, params.yearMonth);
     const otherDeduction = existing ? roundMoney(Number(existing.other_deduction || 0)) : 0;
     const specialDeduction = roundMoney(Number(emp.special_additional_deduction || 0));
 
@@ -301,13 +299,14 @@ export async function calculateMonthlyPayroll(
     if (existing) {
       await db.execute(
         `UPDATE payroll_records
-         SET hotel_id = ?, base_salary = ?, prorated_days = ?, total_month_days = ?,
+         SET advance_deduction = ?, hotel_id = ?, base_salary = ?, prorated_days = ?, total_month_days = ?,
              night_shifts = ?, night_allowance = ?, overtime_hours = ?, overtime_pay = ?,
              leave_deduction_days = ?, leave_deduction = ?, city_ss_base = ?, social_security = ?,
              special_deduction = ?, taxable_income = ?, ytd_taxable_income = ?, ytd_tax_paid = ?, income_tax = ?,
              gross_pay = ?, net_pay = ?, is_resigned_settlement = ?, updated_at = ?
          WHERE id = ?`,
         [
+          advanceDeduction,
           emp.hotel_id,
           baseSalary,
           proratedDays,

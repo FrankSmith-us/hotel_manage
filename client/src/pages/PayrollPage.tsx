@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Calculator, CheckCircle2, Download, Edit3, Settings2 } from 'lucide-react';
+import { Calculator, Download, Edit3, Settings2 } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { StatusBadge } from '../components/StatusBadge';
 import { useToast } from '../components/Toast';
@@ -52,6 +52,8 @@ interface PayrollRow {
   performance_bonus: number;
   social_security: number;
   income_tax?: number;
+  batch_id: number | null;
+  advance_deduction: number;
   gross_pay: number;
   net_pay: number;
   status: string;
@@ -183,19 +185,6 @@ export function PayrollPage() {
     }
   };
 
-  const handleConfirmAll = async () => {
-    try {
-      const res = await apiFetch<{ confirmedCount: number }>('/api/payroll/confirm', {
-        method: 'POST',
-        body: JSON.stringify({ yearMonth }),
-      });
-      showToast(`已确认锁账 ${res.confirmedCount} 条薪资记录`);
-      await load();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '确认失败', 'error');
-    }
-  };
-
   const handleSaveBonus = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editing) return;
@@ -260,20 +249,12 @@ export function PayrollPage() {
               <Calculator className="w-4 h-4" /> 一键核算本月薪资
             </button>
           )}
-          {canCalculate && records.some((r) => r.status === 'DRAFT') && (
+          {canCalculate && records.some((r) => r.status === 'DRAFT' && !r.batch_id) && (
             <button
               onClick={handleSubmitBatch}
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold"
             >
               提交批次审批
-            </button>
-          )}
-          {canEditOrConfirm && records.some((r) => r.status === 'DRAFT') && (
-            <button
-              onClick={handleConfirmAll}
-              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold flex items-center gap-1.5"
-            >
-              <CheckCircle2 className="w-4 h-4" /> 确认锁账
             </button>
           )}
           {canEditOrConfirm && (
@@ -346,7 +327,7 @@ export function PayrollPage() {
                       确认发放
                     </button>
                   )}
-                  {['HQ_ADMIN', 'HR_MANAGER', 'FINANCE'].includes(user?.role || '') && (
+                  {['APPROVED', 'PAID'].includes(b.status) && ['HQ_ADMIN', 'HR_MANAGER', 'FINANCE'].includes(user?.role || '') && (
                     <button
                       onClick={() => downloadCsv(`/api/payroll/batches/${b.id}/bank-export`, `bank-payout-${b.batch_no}.csv`)}
                       className="px-2.5 py-1 rounded-lg border border-stone-200 bg-white text-stone-700"
@@ -457,13 +438,14 @@ export function PayrollPage() {
                   <td className="px-3 py-3 text-right text-stone-500">-{formatMoney(r.income_tax || 0)}</td>
                   <td className="px-3 py-3 text-right font-bold text-sm text-stone-900">
                     {formatMoney(r.net_pay)}
+                    {Number(r.advance_deduction) > 0 && <div className="text-xs">含借款扣回 {formatMoney(r.advance_deduction)}</div>}
                   </td>
                   <td className="px-3 py-3">
-                    <StatusBadge status={r.status} />
+                    <StatusBadge status={r.batch_id && r.status === 'DRAFT' ? 'PENDING_APPROVAL' : r.status} />
                   </td>
                   {canEditOrConfirm && (
                     <td className="px-4 py-3 text-right">
-                      {r.status === 'DRAFT' && (
+                      {r.status === 'DRAFT' && !r.batch_id && (
                         <button
                           onClick={() => {
                             setEditing(r);

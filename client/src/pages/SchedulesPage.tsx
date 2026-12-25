@@ -25,6 +25,7 @@ interface ScheduleResponse {
     assigned_hotel_name: string;
     shift_date: string;
     shift_type: string;
+    needs_cover: number;
     is_cross_store: number;
     notes: string | null;
   }>;
@@ -210,6 +211,7 @@ export function SchedulesPage() {
                           } ${canEdit ? 'hover:ring-2 hover:ring-brand-300 cursor-pointer' : 'cursor-default'}`}
                         >
                           <div>{meta ? meta.label : '未排班'}</div>
+                          {s?.needs_cover === 1 && <div className="text-red-700 font-bold">已请假 · 需替班</div>}
                           {s?.is_cross_store === 1 && (
                             <div className="text-[10px] mt-0.5 text-brand-700 font-semibold truncate">
                               支援：{s.assigned_hotel_name}

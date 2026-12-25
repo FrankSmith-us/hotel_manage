@@ -1,3 +1,4 @@
+import { DbQueryRunner } from '../../db/adapter';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../../db';
@@ -149,6 +150,20 @@ router.get(
   })
 );
 
+async function checkCalendar(tx: DbQueryRunner, employeeId: number, start: string, end: string) {
+  // Serialize submissions across both leave and overtime endpoints.
+  await tx.queryOne(`SELECT id FROM employees WHERE id = ?${tx.forUpdateSuffix()}`, [employeeId]);
+  const leave = await tx.queryOne(
+    `SELECT id FROM leave_requests WHERE employee_id = ? AND status IN ('PENDING_APPROVAL','APPROVED')
+     AND start_date <= ? AND end_date >= ? LIMIT 1${tx.forUpdateSuffix()}`, [employeeId, end, start]
+  );
+  const overtime = await tx.queryOne(
+    `SELECT id FROM overtime_requests WHERE employee_id = ? AND status IN ('PENDING_APPROVAL','APPROVED')
+     AND overtime_date BETWEEN ? AND ? LIMIT 1${tx.forUpdateSuffix()}`, [employeeId, start, end]
+  );
+  if (leave || overtime) throw new AppError(409, '日期与审批中或已通过的请假、加班记录重叠');
+}
+
 const createLeaveSchema = z.object({
   leave_type: z.enum([
     'ANNUAL',
@@ -188,7 +203,7 @@ router.post(
     if (body.leave_type === 'OVERTIME') {
       effectiveDays = 0;
       const maxOvertimeHours = Math.min(36, calendarDays * 24);
-      if (body.hours <= 0 || body.hours > maxOvertimeHours) {
+      if (body.hours < 0.5 || body.hours > maxOvertimeHours) {
         throw new AppError(400, `加班时长须在 0.5 ~ ${maxOvertimeHours} 小时之间`);
       }
     } else {
@@ -204,25 +219,29 @@ router.post(
     const leaveYear = Number(body.start_date.slice(0, 4));
     const tracksBalance = body.leave_type === 'ANNUAL' || body.leave_type === 'COMP_OFF';
 
+    if (tracksBalance && body.start_date.slice(0, 4) !== body.end_date.slice(0, 4)) {
+      throw new AppError(400, '年假和调休按年度扣减，请分年度提交');
+    }
+
     // D-02: GENERAL_MANAGER leave uses filing/auto-approve mode
     if (user.role === 'GENERAL_MANAGER') {
       const leaveId = await db.transaction(async (tx) => {
+        await checkCalendar(tx, user.employee_id!, body.start_date, body.end_date);
         if (tracksBalance) {
           const bal = await tx.queryOne<{ id: number; total_days: number; used_days: number; pending_days: number }>(
             `SELECT id, total_days, used_days, pending_days FROM leave_balances
-             WHERE employee_id = ? AND year = ? AND leave_type = ?`,
+             WHERE employee_id = ? AND year = ? AND leave_type = ?${tx.forUpdateSuffix()}`,
             [user.employee_id, leaveYear, body.leave_type]
           );
-          if (bal) {
-            const avail = roundMoney(Number(bal.total_days) - Number(bal.used_days) - Number(bal.pending_days));
-            if (effectiveDays > avail) {
-              throw new AppError(400, `剩余${body.leave_type === 'ANNUAL' ? '年假' : '调休'}额度不足（可用 ${avail} 天）`);
-            }
-            await tx.execute(
-              `UPDATE leave_balances SET used_days = ?, updated_at = ? WHERE id = ?`,
-              [roundMoney(Number(bal.used_days) + effectiveDays), ts, bal.id]
-            );
+          if (!bal) throw new AppError(400, '该年度假期余额未初始化，请联系人事');
+          const avail = roundMoney(Number(bal.total_days) - Number(bal.used_days) - Number(bal.pending_days));
+          if (effectiveDays > avail) {
+            throw new AppError(400, `剩余${body.leave_type === 'ANNUAL' ? '年假' : '调休'}额度不足（可用 ${avail} 天）`);
           }
+          await tx.execute(
+            `UPDATE leave_balances SET used_days = ?, updated_at = ? WHERE id = ?`,
+            [roundMoney(Number(bal.used_days) + effectiveDays), ts, bal.id]
+          );
         }
         const ins = await tx.execute(
           `INSERT INTO leave_requests (
@@ -268,22 +287,22 @@ router.post(
     const route = resolved.steps;
 
     const leaveId = await db.transaction(async (tx) => {
+      await checkCalendar(tx, user.employee_id!, body.start_date, body.end_date);
       if (tracksBalance) {
         const bal = await tx.queryOne<{ id: number; total_days: number; used_days: number; pending_days: number }>(
           `SELECT id, total_days, used_days, pending_days FROM leave_balances
-           WHERE employee_id = ? AND year = ? AND leave_type = ?`,
+           WHERE employee_id = ? AND year = ? AND leave_type = ?${tx.forUpdateSuffix()}`,
           [user.employee_id, leaveYear, body.leave_type]
         );
-        if (bal) {
-          const avail = roundMoney(Number(bal.total_days) - Number(bal.used_days) - Number(bal.pending_days));
-          if (effectiveDays > avail) {
-            throw new AppError(400, `剩余${body.leave_type === 'ANNUAL' ? '年假' : '调休'}额度不足（可用 ${avail} 天）`);
-          }
-          await tx.execute(
-            `UPDATE leave_balances SET pending_days = ?, updated_at = ? WHERE id = ?`,
-            [roundMoney(Number(bal.pending_days) + effectiveDays), ts, bal.id]
-          );
+        if (!bal) throw new AppError(400, '该年度假期余额未初始化，请联系人事');
+        const avail = roundMoney(Number(bal.total_days) - Number(bal.used_days) - Number(bal.pending_days));
+        if (effectiveDays > avail) {
+          throw new AppError(400, `剩余${body.leave_type === 'ANNUAL' ? '年假' : '调休'}额度不足（可用 ${avail} 天）`);
         }
+        await tx.execute(
+          `UPDATE leave_balances SET pending_days = ?, updated_at = ? WHERE id = ?`,
+          [roundMoney(Number(bal.pending_days) + effectiveDays), ts, bal.id]
+        );
       }
       const ins = await tx.execute(
         `INSERT INTO leave_requests (
@@ -372,7 +391,7 @@ router.post(
         if (leave.leave_type === 'ANNUAL' || leave.leave_type === 'COMP_OFF') {
           const yr = Number(leave.start_date.slice(0, 4));
           await tx.execute(
-            `UPDATE leave_balances SET pending_days = MAX(0, pending_days - ?), updated_at = ?
+            `UPDATE leave_balances SET pending_days = ${tx.dialect === 'mysql' ? 'GREATEST' : 'MAX'}(0, pending_days - ?), updated_at = ?
              WHERE employee_id = ? AND year = ? AND leave_type = ?`,
             [leave.days, ts, leave.employee_id, yr, leave.leave_type]
           );
@@ -453,7 +472,7 @@ router.post(
         if (lvUpd.affectedRows !== 1) throw new AppError(409, '申请状态已变更，请刷新后重试');
         if (tracksBal) {
           await tx.execute(
-            `UPDATE leave_balances SET pending_days = MAX(0, pending_days - ?), updated_at = ?
+            `UPDATE leave_balances SET pending_days = ${tx.dialect === 'mysql' ? 'GREATEST' : 'MAX'}(0, pending_days - ?), updated_at = ?
              WHERE employee_id = ? AND year = ? AND leave_type = ?`,
             [leave.days, ts, leave.employee_id, yr, leave.leave_type]
           );
@@ -486,7 +505,7 @@ router.post(
           if (tracksBal) {
             await tx.execute(
               `UPDATE leave_balances
-               SET pending_days = MAX(0, pending_days - ?), used_days = used_days + ?, updated_at = ?
+               SET pending_days = ${tx.dialect === 'mysql' ? 'GREATEST' : 'MAX'}(0, pending_days - ?), used_days = used_days + ?, updated_at = ?
                WHERE employee_id = ? AND year = ? AND leave_type = ?`,
               [leave.days, leave.days, ts, leave.employee_id, yr, leave.leave_type]
             );
@@ -546,7 +565,7 @@ router.post(
       if (leave.leave_type === 'ANNUAL' || leave.leave_type === 'COMP_OFF') {
         const yr = Number(leave.start_date.slice(0, 4));
         await tx.execute(
-          `UPDATE leave_balances SET used_days = MAX(0, used_days - ?), updated_at = ?
+          `UPDATE leave_balances SET used_days = ${tx.dialect === 'mysql' ? 'GREATEST' : 'MAX'}(0, used_days - ?), updated_at = ?
            WHERE employee_id = ? AND year = ? AND leave_type = ?`,
           [leave.days, ts, leave.employee_id, yr, leave.leave_type]
         );
@@ -825,6 +844,7 @@ router.post(
     const ts = nowIso();
     const requestNo = generateCode('OT');
     const otId = await db.transaction(async (tx) => {
+      await checkCalendar(tx, user.employee_id!, body.overtime_date, body.overtime_date);
       const ins = await tx.execute(
         `INSERT INTO overtime_requests (
           request_no, employee_id, hotel_id, overtime_date, day_type, hours, comp_mode, multiplier,

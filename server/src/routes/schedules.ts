@@ -69,7 +69,10 @@ router.get(
       is_cross_store: number;
       notes: string | null;
     }>(
-      `SELECT s.*, ah.name AS assigned_hotel_name, hh.name AS home_hotel_name,
+      `SELECT s.*, EXISTS (
+         SELECT 1 FROM leave_requests l WHERE l.employee_id = s.employee_id AND l.status = 'APPROVED'
+         AND l.leave_type <> 'OVERTIME' AND s.shift_type <> 'OFF' AND s.shift_date BETWEEN l.start_date AND l.end_date
+       ) AS needs_cover, ah.name AS assigned_hotel_name, hh.name AS home_hotel_name,
               e.name AS emp_name, e.emp_no, e.position
        FROM shift_schedules s
        JOIN hotels ah ON ah.id = s.assigned_hotel_id

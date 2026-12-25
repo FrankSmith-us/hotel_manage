@@ -661,8 +661,11 @@ export async function getAvailableAdvanceBalance(
     params
   );
 
+  const pending = await db.queryOne<{ amount: number }>(
+    "SELECT SUM(amount) AS amount FROM salary_recoveries WHERE advance_id = ? AND status = 'PENDING'", [advanceId]
+  );
   const available = roundMoney(
-    Number(advance.amount) -
+    Number(advance.amount) - Number(pending?.amount || 0) -
       Number(advance.offset_amount) -
       Number(advance.repaid_amount || 0) -
       Number(reservedRow?.reserved || 0)

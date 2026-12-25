@@ -1,3 +1,4 @@
+import { reserveRecovery } from '../services/salaryRecovery';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../../db';
@@ -135,13 +136,13 @@ router.get(
           ? await getUserLastHandledAction(db, 'CASH_ADVANCE', row.id, user.id)
           : { my_last_action: null, my_acted_at: null };
 
-      const remainingDebt = Math.max(
-        0,
-        roundMoney(Number(row.amount) - Number(row.offset_amount || 0) - Number(row.repaid_amount || 0))
-      );
-
+      const recoveryPlans = row.status === 'DISBURSED' ? await db.query(
+        "SELECT id, salary_month, amount FROM salary_recoveries WHERE advance_id = ? AND status = 'PENDING' ORDER BY salary_month",
+        [row.id]
+      ) : [];
       enriched.push({
         ...row,
+        recoveryPlans,
         repaid_amount: roundMoney(Number(row.repaid_amount || 0)),
         available_balance: availableBalance,
         is_overdue: row.status === 'DISBURSED' && row.expected_settle_date < today,
@@ -165,7 +166,7 @@ router.get(
         canRepay:
           ['HQ_ADMIN', 'FINANCE'].includes(user.role) &&
           row.status === 'DISBURSED' &&
-          remainingDebt > 0,
+          availableBalance > 0,
       });
     }
 
@@ -579,6 +580,7 @@ router.post(
     const body = z
       .object({
         amount: z.number().positive('还款金额必须大于0'),
+        salary_month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
         repayment_method: z.enum(['BANK_TRANSFER', 'CASH', 'SALARY_DEDUCTION']).default('BANK_TRANSFER'),
         payment_ref: z.string().trim().optional().default(''),
         remark: z.string().trim().optional().default(''),
@@ -606,9 +608,15 @@ router.post(
       if (adv.status !== 'DISBURSED') {
         throw new AppError(400, '仅已放款(DISBURSED)的借款单可登记还款');
       }
-      const remaining = roundMoney(Number(adv.amount) - Number(adv.offset_amount || 0) - Number(adv.repaid_amount || 0));
+      if (repayAmt <= 0) throw new AppError(400, '还款金额至少为 0.01 元');
+      if (body.repayment_method === 'SALARY_DEDUCTION') {
+        if (!body.salary_month) throw new AppError(400, '请选择工资扣回月份');
+        const planId = await reserveRecovery(tx, id, body.salary_month, req.user!, repayAmt);
+        return { planId, status: adv.status, repaid_amount: Number(adv.repaid_amount) };
+      }
+      const { availableBalance: remaining } = await getAvailableAdvanceBalance(tx, id);
       if (repayAmt > remaining) {
-        throw new AppError(400, `还款金额不能超过剩余未还金额 ¥${remaining.toFixed(2)}`);
+        throw new AppError(400, `还款金额不能超过扣除预占后的可用余额 ¥${remaining.toFixed(2)}`);
       }
 
       const newRepaid = roundMoney(Number(adv.repaid_amount || 0) + repayAmt);
@@ -653,6 +661,32 @@ router.post(
     });
 
     res.json(result);
+  })
+);
+
+router.post(
+  '/:id/recoveries/:planId/cancel',
+  requireRoles('HQ_ADMIN', 'FINANCE'),
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    await getDb().transaction(async tx => {
+      const plan = await tx.queryOne<{ employee_id: number; salary_month: string; id: number; amount: number }>(
+        `SELECT employee_id, salary_month, id, amount FROM salary_recoveries
+         WHERE id = ? AND advance_id = ? AND status = 'PENDING'${tx.forUpdateSuffix()}`,
+        [Number(req.params.planId), id]
+      );
+      if (!plan) throw new AppError(409, '扣回计划已处理或不存在');
+      const frozen = await tx.queryOne(
+        `SELECT id FROM payroll_records WHERE employee_id = ? AND payroll_records.year_month = ?
+         AND (batch_id IS NOT NULL OR status <> 'DRAFT')${tx.forUpdateSuffix()}`,
+        [plan.employee_id, plan.salary_month]
+      );
+      if (frozen) throw new AppError(409, '工资已送审或锁账，不能撤销计划');
+      await tx.execute("UPDATE salary_recoveries SET status = 'CANCELLED' WHERE id = ?", [plan.id]);
+      await logApprovalAction(tx, { bizType: 'CASH_ADVANCE', bizId: id, actor: req.user!, action: 'CANCEL_REPAY_PLAN',
+        comment: `撤销 ${plan.salary_month} 工资扣回计划 ¥${plan.amount}` });
+    });
+    res.json({ ok: true });
   })
 );
 

@@ -616,6 +616,20 @@ CREATE TABLE IF NOT EXISTS budget_change_logs (
   CONSTRAINT fk_budget_logs_user FOREIGN KEY (changed_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS salary_recoveries (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  advance_id BIGINT NOT NULL,
+  employee_id BIGINT NOT NULL,
+  salary_month VARCHAR(7) NOT NULL,
+  amount DECIMAL(12, 2) NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+  created_by BIGINT NOT NULL,
+  created_at VARCHAR(32) NOT NULL,
+  repayment_no VARCHAR(32) NULL,
+  INDEX idx_recovery_emp (employee_id, salary_month, status), INDEX idx_recovery_adv (advance_id, status),
+  FOREIGN KEY (advance_id) REFERENCES cash_advances(id)
+);
+
 CREATE TABLE IF NOT EXISTS cash_advance_repayments (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   advance_id BIGINT NOT NULL,

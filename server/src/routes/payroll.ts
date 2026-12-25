@@ -1,3 +1,4 @@
+import { pendingRecoveries, settleRecoveries } from '../services/salaryRecovery';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../../db';
@@ -116,6 +117,7 @@ router.put(
         id: number;
         employee_id: number;
         year_month: string;
+        batch_id: number | null;
         status: string;
         base_salary: number;
         night_allowance: number;
@@ -129,13 +131,16 @@ router.put(
         other_deduction: number;
       }>(`SELECT * FROM payroll_records WHERE id = ?${tx.forUpdateSuffix()}`, [id]);
       if (!row) throw new AppError(404, '薪资记录不存在');
-      if (row.status !== 'DRAFT') {
-        throw new AppError(400, '已确认/已发放的薪资记录不可修改');
+      if (row.batch_id || row.status !== 'DRAFT') {
+        throw new AppError(400, '审批中或已锁账的薪资记录不可修改');
       }
 
       const bonus = roundMoney(body.performance_bonus ?? Number(row.performance_bonus || 0));
       const otherAllowance = roundMoney(body.other_allowance ?? Number(row.other_allowance || 0));
-      const advanceDeduction = roundMoney(body.advance_deduction ?? Number(row.advance_deduction || 0));
+      const { total: advanceDeduction } = await pendingRecoveries(tx, row.employee_id, row.year_month);
+      if (body.advance_deduction !== undefined && body.advance_deduction !== advanceDeduction) {
+        throw new AppError(400, '借款扣回金额由借款还款计划生成，请在借款页面登记');
+      }
       const otherDeduction = roundMoney(body.other_deduction ?? Number(row.other_deduction || 0));
       const grossPay = Math.max(
         0,
@@ -199,89 +204,9 @@ router.put(
   })
 );
 
-router.post(
-  '/confirm',
-  requireRoles('HQ_ADMIN', 'HR_MANAGER', 'FINANCE'),
-  asyncHandler(async (req, res) => {
-    const body = z
-      .object({
-        yearMonth: z.string().regex(/^\d{4}-\d{2}$/),
-        hotelId: z.number().int().positive().optional(),
-      })
-      .parse(req.body);
-
-    const db = getDb();
-    const ts = nowIso();
-    const conditions = ['`year_month` = ?', `status = 'DRAFT'`];
-    const params: unknown[] = [req.user!.id, ts, ts, body.yearMonth];
-    if (body.hotelId) {
-      conditions.push('hotel_id = ?');
-      params.push(body.hotelId);
-    }
-
-    const confirmedCount = await db.transaction(async (tx) => {
-      const result = await tx.execute(
-        `UPDATE payroll_records
-         SET status = 'CONFIRMED', confirmed_by = ?, confirmed_at = ?, updated_at = ?
-         WHERE ${conditions.join(' AND ')}`,
-        params
-      );
-      if (result.affectedRows > 0) {
-        await logApprovalAction(tx, {
-          bizType: 'PAYROLL',
-          bizId: body.hotelId ?? 0,
-          action: 'CONFIRM',
-          actor: req.user!,
-          comment: `确认锁账 ${body.yearMonth} 薪资共 ${result.affectedRows} 条${body.hotelId ? `（门店 ${body.hotelId}）` : ''}`,
-        });
-      }
-      return result.affectedRows;
-    });
-
-    res.json({ ok: true, confirmedCount });
-  })
-);
-
-router.post(
-  '/mark-paid',
-  requireRoles('HQ_ADMIN', 'FINANCE'),
-  asyncHandler(async (req, res) => {
-    const body = z
-      .object({
-        yearMonth: z.string().regex(/^\d{4}-\d{2}$/),
-        hotelId: z.number().int().positive().optional(),
-      })
-      .parse(req.body);
-
-    const db = getDb();
-    const ts = nowIso();
-    const conditions = ['`year_month` = ?', `status = 'CONFIRMED'`];
-    const params: unknown[] = [ts, body.yearMonth];
-    if (body.hotelId) {
-      conditions.push('hotel_id = ?');
-      params.push(body.hotelId);
-    }
-
-    const paidCount = await db.transaction(async (tx) => {
-      const result = await tx.execute(
-        `UPDATE payroll_records SET status = 'PAID', updated_at = ? WHERE ${conditions.join(' AND ')}`,
-        params
-      );
-      if (result.affectedRows > 0) {
-        await logApprovalAction(tx, {
-          bizType: 'PAYROLL',
-          bizId: body.hotelId ?? 0,
-          action: 'PAY',
-          actor: req.user!,
-          comment: `标记发放 ${body.yearMonth} 薪资共 ${result.affectedRows} 条`,
-        });
-      }
-      return result.affectedRows;
-    });
-
-    res.json({ ok: true, paidCount });
-  })
-);
+router.post(['/confirm', '/mark-paid'], (_req, res) => {
+  res.status(409).json({ message: '请通过工资批次审批和发放，不能直接锁账或发放' });
+});
 
 router.get(
   '/export',
@@ -453,21 +378,29 @@ router.post(
     const batchNo = generateCode('PAY');
 
     const batch = await db.transaction(async (tx) => {
-      const cond = ['`year_month` = ?', `status = 'DRAFT'`];
+      const cond = ['`year_month` = ?', `status = 'DRAFT'`, 'batch_id IS NULL'];
       const params: unknown[] = [body.yearMonth];
       if (body.hotelId) {
         cond.push('hotel_id = ?');
         params.push(body.hotelId);
       }
 
-      const draftRows = await tx.query<{ id: number; gross_pay: number; net_pay: number }>(
-        `SELECT id, gross_pay, net_pay FROM payroll_records WHERE ${cond.join(' AND ')}`,
+      const draftRows = await tx.query<{ id: number; employee_id: number; gross_pay: number; net_pay: number; advance_deduction: number; disposable: number }>(
+        `SELECT id, employee_id, gross_pay, net_pay, advance_deduction,
+         gross_pay - social_security - income_tax - other_deduction AS disposable FROM payroll_records WHERE ${cond.join(' AND ')} ORDER BY id${tx.forUpdateSuffix()}`,
         params
       );
       if (draftRows.length === 0) {
         throw new AppError(400, '当前没有待提交审批的草稿薪资记录');
       }
 
+      for (const row of draftRows) {
+        const { total } = await pendingRecoveries(tx, row.employee_id, body.yearMonth);
+        if (total !== Number(row.advance_deduction)) throw new AppError(409, '借款计划已变化，请重新核算工资');
+        if (total > 0 && total > roundMoney(Number(row.disposable))) {
+          throw new AppError(409, '工资不足以扣回借款，请先调整扣回计划');
+        }
+      }
       const totalEmployees = draftRows.length;
       const totalGross = roundMoney(draftRows.reduce((s, r) => s + Number(r.gross_pay || 0), 0));
       const totalNet = roundMoney(draftRows.reduce((s, r) => s + Number(r.net_pay || 0), 0));
@@ -480,10 +413,12 @@ router.post(
         [batchNo, body.yearMonth, body.hotelId ?? null, totalEmployees, totalGross, totalNet, user.id, ts, ts]
       );
 
-      await tx.execute(
-        `UPDATE payroll_records SET batch_id = ?, updated_at = ? WHERE ${cond.join(' AND ')}`,
-        [ins.insertId, ts, ...params]
+      const linked = await tx.execute(
+        `UPDATE payroll_records SET batch_id = ?, updated_at = ?
+         WHERE batch_id IS NULL AND status = 'DRAFT' AND id IN (${draftRows.map(() => '?').join(',')})`,
+        [ins.insertId, ts, ...draftRows.map(row => row.id)]
       );
+      if (linked.affectedRows !== totalEmployees) throw new AppError(409, '工资明细已变化，请重新提交');
 
       const resolved = await resolveApprovalRoute(
         tx,
@@ -695,21 +630,34 @@ router.post(
     const id = Number(req.params.id);
     const { payment_ref } = z
       .object({
-        payment_ref: z.string().min(2, '请填写银行代发流水号'),
+        payment_ref: z.string().trim().min(2, '请填写银行代发流水号').max(64),
       })
       .parse(req.body);
 
     const db = getDb();
     const ts = nowIso();
     await db.transaction(async (tx) => {
-      const batch = await tx.queryOne<{ id: number; status: string; submitted_by: number }>(
-        `SELECT id, status, submitted_by FROM payroll_batches WHERE id = ?${tx.forUpdateSuffix()}`,
+      const batch = await tx.queryOne<{ id: number; status: string; submitted_by: number; total_employees: number; total_gross: number; total_net: number }>(
+        `SELECT id, status, submitted_by, total_employees, total_gross, total_net FROM payroll_batches WHERE id = ?${tx.forUpdateSuffix()}`,
         [id]
       );
       if (!batch) throw new AppError(404, '薪资批次不存在');
       assertSegregation(req.user!.id, batch.submitted_by, '禁止薪资制单人与发放人为同一人');
       if (batch.status !== 'APPROVED') throw new AppError(400, '仅审批通过的薪资批次可执行发放');
 
+      const rows = await tx.query<{ employee_id: number; year_month: string; advance_deduction: number; status: string; gross_pay: number; net_pay: number }>(
+        `SELECT employee_id, payroll_records.year_month, advance_deduction, status, gross_pay, net_pay FROM payroll_records WHERE batch_id = ?${tx.forUpdateSuffix()}`, [id]
+      );
+      if (!rows.length || rows.length !== Number(batch.total_employees) ||
+          rows.some(row => row.status !== 'CONFIRMED') ||
+          roundMoney(rows.reduce((sum, row) => sum + Number(row.gross_pay), 0)) !== Number(batch.total_gross) ||
+          roundMoney(rows.reduce((sum, row) => sum + Number(row.net_pay), 0)) !== Number(batch.total_net)) {
+        throw new AppError(409, '工资明细与审批批次不一致，已阻止发放');
+      }
+
+      for (const row of rows) {
+        await settleRecoveries(tx, row.employee_id, row.year_month, Number(row.advance_deduction), req.user!, payment_ref);
+      }
       const upd = await tx.execute(
         `UPDATE payroll_batches SET status = 'PAID', paid_by = ?, payment_ref = ?, paid_at = ?, updated_at = ?
          WHERE id = ? AND status = 'APPROVED'`,
@@ -741,12 +689,13 @@ router.get(
   asyncHandler(async (req, res) => {
     const id = Number(req.params.id);
     const db = getDb();
-    const batch = await db.queryOne<{ id: number; batch_no: string; year_month: string }>(
-      'SELECT id, batch_no, `year_month` FROM payroll_batches WHERE id = ?',
+    const batch = await db.queryOne<{ id: number; batch_no: string; year_month: string; status: string }>(
+      'SELECT id, batch_no, `year_month`, status FROM payroll_batches WHERE id = ?',
       [id]
     );
     if (!batch) throw new AppError(404, '薪资批次不存在');
 
+    if (!['APPROVED', 'PAID'].includes(batch.status)) throw new AppError(409, '审批通过后才可导出银行代发单');
     const rows = await db.query<{
       emp_no: string;
       emp_name: string;

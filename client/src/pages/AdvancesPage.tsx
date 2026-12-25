@@ -26,6 +26,7 @@ interface AdvanceRow {
   offset_amount: number;
   repaid_amount?: number;
   available_balance: number;
+  recoveryPlans: { id: number; salary_month: string; amount: number }[];
   purpose: string;
   expected_settle_date: string;
   payee_name?: string | null;
@@ -74,6 +75,7 @@ export function AdvancesPage() {
 
   const [repayRow, setRepayRow] = useState<AdvanceRow | null>(null);
   const [repayAmount, setRepayAmount] = useState(0);
+  const [salaryMonth, setSalaryMonth] = useState('');
   const [repayMethod, setRepayMethod] = useState<'BANK_TRANSFER' | 'CASH' | 'SALARY_DEDUCTION'>('BANK_TRANSFER');
   const [repayRef, setRepayRef] = useState('');
   const [repayRemark, setRepayRemark] = useState('');
@@ -223,11 +225,12 @@ export function AdvancesPage() {
         body: JSON.stringify({
           amount: Number(repayAmount),
           repayment_method: repayMethod,
+          salary_month: repayMethod === 'SALARY_DEDUCTION' ? salaryMonth : undefined,
           payment_ref: repayRef,
           remark: repayRemark,
         }),
       });
-      showToast('还款登记成功');
+      showToast(repayMethod === 'SALARY_DEDUCTION' ? '扣回计划已登记，请重新核算对应月份工资' : '还款登记成功');
       setRepayRow(null);
       setRepayRef('');
       setRepayRemark('');
@@ -315,7 +318,7 @@ export function AdvancesPage() {
                   {Number(r.repaid_amount || 0) > 0 && (
                     <div className="text-emerald-700">已还 {formatMoney(r.repaid_amount)}</div>
                   )}
-                  <div className="text-sky-700 font-medium">余 {formatMoney(r.available_balance)}</div>
+                  <div className="text-sky-700 font-medium">可用 {formatMoney(r.available_balance)}</div>
                 </td>
                 <td className="px-4 py-3.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -410,13 +413,29 @@ export function AdvancesPage() {
                       <Banknote className="w-3.5 h-3.5" /> 财务放款
                     </button>
                   )}
+                  {r.recoveryPlans.map(plan => (
+                    <div key={plan.id} className="text-xs text-stone-600">
+                      {plan.salary_month} 待扣 {formatMoney(plan.amount)}
+                      {['HQ_ADMIN', 'FINANCE'].includes(user?.role || '') && (
+                        <button className="ml-2 text-red-700" onClick={async () => {
+                          if (!window.confirm('确定撤销该扣回计划？撤销后请重新核算工资。')) return;
+                          try {
+                            await apiFetch(`/api/advances/${r.id}/recoveries/${plan.id}/cancel`, { method: 'POST' });
+                            await load();
+                            showToast('已撤销，请重新核算该月工资');
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : '撤销失败', 'error');
+                          }
+                        }}>撤销计划</button>
+                      )}
+                    </div>
+                  ))}
                   {r.canRepay && (
                     <button
                       onClick={() => {
                         setRepayRow(r);
-                        setRepayAmount(
-                          Math.max(0, Number(r.amount) - Number(r.offset_amount || 0) - Number(r.repaid_amount || 0))
-                        );
+                        setRepayAmount(r.available_balance);
+                        setSalaryMonth('');
                         setRepayMethod('BANK_TRANSFER');
                         setRepayRef(`REP-${Date.now().toString().slice(-6)}`);
                         setRepayRemark('');
@@ -559,6 +578,13 @@ export function AdvancesPage() {
 
       <Modal open={Boolean(repayRow)} onClose={() => setRepayRow(null)} title="登记借款还款">
         <form onSubmit={handleRepay} className="space-y-4">
+          {repayMethod === 'SALARY_DEDUCTION' && (
+            <label className="block text-sm">扣回工资月份
+              <input required type="month" className="ml-2 border rounded p-2" value={salaryMonth}
+                onChange={e => setSalaryMonth(e.target.value)} />
+              <p className="mt-2 text-xs">登记后需重新核算该月工资，发放时才计入已还款。</p>
+            </label>
+          )}
           <div className="text-xs text-stone-500">
             借款单：<span className="font-mono text-stone-800">{repayRow?.advance_no}</span>（{repayRow?.applicant_name}）
           </div>
@@ -569,6 +595,7 @@ export function AdvancesPage() {
                 type="number"
                 min="0.01"
                 step="0.01"
+                max={repayRow?.available_balance}
                 value={repayAmount}
                 onChange={(e) => setRepayAmount(Number(e.target.value))}
                 className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm"

@@ -97,7 +97,7 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       'petty_cash_ledger', 'regions', 'reimbursement_allocations', 'reimbursement_items',
       'reimbursements', 'schedule_publications', 'shift_definitions', 'shift_schedules',
       'shift_swap_requests', 'store_budgets', 'suppliers', 'users',
-      'vendor_payments',
+      'vendor_payments', 'salary_recoveries',
     ];
     for (const table of coreTables) assert.ok(mysqlTables.includes(table), table);
     assert.deepEqual(mysqlTables, sqliteTables);
@@ -1894,12 +1894,28 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     assert.equal(repay1.status, 200);
     assert.equal(repay1.data.status, 'DISBURSED');
 
+    const plan = await req('POST', `/api/advances/${advId}/repay`, {
+      token: finToken, body: { amount: 100, repayment_method: 'SALARY_DEDUCTION', salary_month: '2026-07' },
+    });
+    assert.equal(plan.status, 200);
+    assert.equal(plan.data.repaid_amount, 400);
+    const extra = await req('POST', `/api/advances/${advId}/repay`, {
+      token: finToken, body: { amount: 50, repayment_method: 'SALARY_DEDUCTION', salary_month: '2026-07' },
+    });
+    assert.equal(extra.status, 200);
+    const cancelUrl = `/api/advances/${advId}/recoveries/${extra.data.planId}/cancel`;
+    assert.equal((await req('POST', cancelUrl, { token: staffToken })).status, 403);
+    assert.equal((await req('POST', cancelUrl, { token: finToken })).status, 200);
+    assert.equal((await req('POST', cancelUrl, { token: finToken })).status, 409);
+    assert.equal((await req('POST', `/api/advances/${advId}/repay`, {
+      token: finToken, body: { amount: 501, repayment_method: 'CASH' },
+    })).status, 400);
     const repay2 = await req('POST', `/api/advances/${advId}/repay`, {
       token: finToken,
-      body: { amount: 600, repayment_method: 'CASH', remark: '现金结清' },
+      body: { amount: 500, repayment_method: 'CASH', remark: '现金部分还款' },
     });
     assert.equal(repay2.status, 200);
-    assert.equal(repay2.data.status, 'SETTLED');
+    assert.equal(repay2.data.status, 'DISBURSED');
 
     const repList = await req('GET', `/api/advances/${advId}/repayments`, { token: staffToken });
     assert.equal(repList.status, 200);
@@ -1986,10 +2002,10 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     );
     const updRes = await req('PUT', `/api/payroll/${midRec.id}`, {
       token: finToken,
-      body: { performance_bonus: 500, other_allowance: 200, advance_deduction: 300, other_deduction: 100 },
+      body: { performance_bonus: 500, other_allowance: 200, other_deduction: 400 },
     });
     assert.equal(updRes.status, 200);
-    // gross = 3000 + 500 + 200 = 3700; net = max(0, gross - ss - tax - 300 - 100)
+    // gross = 3000 + 500 + 200 = 3700; net = max(0, gross - ss - tax - 400)
     assert.equal(updRes.data.record.gross_pay, 3700);
     const expectedNet = Math.max(
       0,
@@ -1997,19 +2013,31 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
         (updRes.data.record.gross_pay -
           updRes.data.record.social_security -
           (updRes.data.record.income_tax || 0) -
-          300 -
-          100) *
+          400) *
           100
       ) / 100
     );
     assert.equal(updRes.data.record.net_pay, expectedNet);
 
-    // 5. Confirm lock prevents further edits
-    assert.equal((await req('POST', '/api/payroll/confirm', { token: finToken, body: { yearMonth: ym, hotelId: 2 } })).status, 200);
+    // 5. Legacy direct confirmation is blocked. Submission freezes the records.
+    assert.equal((await req('POST', '/api/payroll/confirm', { token: finToken, body: { yearMonth: ym, hotelId: 2 } })).status, 409);
+    const submit = () => req('POST', '/api/payroll/batches/submit', { token: hrToken, body: { yearMonth: ym, hotelId: 2 } });
+    const submitted = await submit();
+    assert.equal(submitted.status, 201);
+    const batchId = submitted.data.batch.id;
+    assert.equal((await req('GET', `/api/payroll/batches/${batchId}/bank-export`, { token: finToken })).status, 409);
+    assert.equal((await req('POST', '/api/payroll/mark-paid', { token: finToken, body: { yearMonth: ym } })).status, 409);
+    assert.equal((await submit()).status, 400);
     assert.equal(
       (await req('PUT', `/api/payroll/${midRec.id}`, { token: finToken, body: { performance_bonus: 600 } })).status,
       400
     );
+    assert.equal((await req('POST', `/api/payroll/batches/${batchId}/action`, {
+      token: finToken, body: { action: 'REJECT', comment: '退回调整' },
+    })).status, 200);
+    assert.equal((await req('PUT', `/api/payroll/${midRec.id}`, {
+      token: finToken, body: { performance_bonus: 600 },
+    })).status, 200);
   });
 
   it('T1-08: offboarding clearance checklist, advance block/salary-deduct, and scheduled execution', async () => {
@@ -2121,6 +2149,13 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     });
     assert.equal(compNow.status, 200);
     assert.ok(compNow.data.archiveId > 0);
+    const plan = await getDb().queryOne<{ amount: number }>(
+      "SELECT amount FROM salary_recoveries WHERE advance_id = ? AND status = 'PENDING'", [advId]
+    );
+    assert.equal(plan?.amount, 500);
+    assert.equal((await req('POST', `/api/advances/${advId}/repay`, {
+      token: finToken, body: { amount: 1, repayment_method: 'CASH' },
+    })).status, 400);
   });
 
   it('T1-09b: city social security clamping, cumulative IIT withholding, special deduction, and RBAC', async () => {
@@ -2227,6 +2262,13 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       403
     );
 
+    // A stale total must block payment without changing the batch.
+    await getDb().execute('UPDATE payroll_batches SET total_net = total_net + 1 WHERE id = ?', [batchId]);
+    assert.equal((await req('POST', `/api/payroll/batches/${batchId}/pay`, {
+      token: finToken, body: { payment_ref: 'MISMATCH' },
+    })).status, 409);
+    await getDb().execute('UPDATE payroll_batches SET total_net = total_net - 1 WHERE id = ?', [batchId]);
+
     // Finance pays batch
     const payRes = await req('POST', `/api/payroll/batches/${batchId}/pay`, {
       token: finToken,
@@ -2234,7 +2276,13 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     });
     assert.equal(payRes.status, 200);
 
-    // 4. Bank CSV export
+    // The payroll payment also settles the reserved advance.
+    const paid = await getDb().queryOne<{ status: string; repaid_amount: number }>(
+      `SELECT a.status, a.repaid_amount FROM salary_recoveries p JOIN cash_advances a ON a.id = p.advance_id
+       WHERE p.salary_month = '2026-07' AND p.status = 'PAID' AND p.amount = 100`
+    );
+    assert.equal(paid?.status, 'SETTLED');
+    assert.equal(paid.repaid_amount, 1000);
     const csvRes = await fetch(`${baseUrl}/api/payroll/batches/${batchId}/bank-export`, {
       headers: { Authorization: `Bearer ${finToken}` },
     });
@@ -2523,6 +2571,12 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     });
     assert.equal(annRes.status, 201);
     const annId = annRes.data.leave.id;
+    const apply = (type: string, start: string, end = start) => req('POST', '/api/leaves', {
+      token: staffToken, body: { leave_type: type, start_date: start, end_date: end, days: start === end ? 1 : 2, reason: '日期校验' },
+    });
+    assert.equal((await apply('SICK', '2026-08-11')).status, 409);
+    assert.equal((await apply('ANNUAL', '2035-01-03')).status, 400);
+    assert.equal((await apply('ANNUAL', '2026-12-31', '2027-01-01')).status, 400);
 
     let balRes = await req('GET', '/api/leaves/balances?year=2026', { token: staffToken });
     let annBal = balRes.data.balances.find((b: any) => b.leave_type === 'ANNUAL');

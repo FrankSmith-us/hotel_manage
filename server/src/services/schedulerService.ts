@@ -1,10 +1,12 @@
+import { reserveRecovery } from './salaryRecovery';
+import { AppError } from '../middleware/auth';
 import { DbAdapter, DbQueryRunner } from '../../db/adapter';
 import { BUSINESS_RULES } from '../config/businessRules';
 import { AuthUser } from '../types';
 import { nowIso, todayStr } from '../utils/numbers';
 import { archiveEmployeeRecords } from './archiveService';
 import { logApprovalAction } from './auditService';
-import { reassignPendingSteps } from './workflowEngine';
+import { getAvailableAdvanceBalance, reassignPendingSteps } from './workflowEngine';
 
 export async function completeOffboardingTx(
   tx: DbQueryRunner,
@@ -28,6 +30,27 @@ export async function completeOffboardingTx(
     [off.employee_id]
   );
   if (!emp) throw new Error(`员工 ${off.employee_id} 不存在`);
+
+  const debts = await tx.query<{ id: number }>(
+    `SELECT id FROM cash_advances WHERE employee_id = ? AND status = 'DISBURSED'
+     AND amount > offset_amount + repaid_amount ORDER BY id${tx.forUpdateSuffix()}`, [off.employee_id]
+  );
+  for (const debt of debts) {
+    if (options?.settlementStatus !== 'SALARY_DEDUCT') throw new AppError(409, '离职执行时仍有借款未结清');
+    const month = off.last_working_date.slice(0, 7);
+    const { availableBalance, advance } = await getAvailableAdvanceBalance(tx, debt.id);
+    const planned = await tx.queryOne<{ total: number }>(
+      "SELECT SUM(amount) AS total FROM salary_recoveries WHERE advance_id = ? AND status = 'PENDING' AND salary_month = ?",
+      [debt.id, month]
+    );
+    const balance = await tx.queryOne<{ amount: number }>(
+      'SELECT amount - offset_amount - repaid_amount AS amount FROM cash_advances WHERE id = ?', [debt.id]
+    );
+    if (!advance || Math.round((availableBalance + Number(planned?.total || 0)) * 100) !== Math.round(Number(balance?.amount) * 100)) {
+      throw new AppError(409, '离职借款存在未完成的冲抵或其他月份扣款计划，请先处理');
+    }
+    if (availableBalance > 0) await reserveRecovery(tx, debt.id, month, actor);
+  }
 
   await tx.execute(
     `UPDATE employees SET status = 'RESIGNED', resign_date = ?, updated_at = ? WHERE id = ?`,
@@ -244,12 +267,17 @@ export async function runScheduledJobs(
     }
     if (!actor) continue;
 
-    await db.transaction(async (tx) => {
-      await completeOffboardingTx(tx, off, actor!, {
-        settlementStatus: off.settlement_status === 'SALARY_DEDUCT' ? 'SALARY_DEDUCT' : 'SETTLED',
+    try {
+      await db.transaction(async (tx) => {
+        await completeOffboardingTx(tx, off, actor!, {
+          settlementStatus: off.settlement_status === 'SALARY_DEDUCT' ? 'SALARY_DEDUCT' : 'SETTLED',
+        });
       });
-    });
-    executedOffboardings++;
+      executedOffboardings++;
+    } catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      console.warn('暂缓离职执行', off.id, err.message);
+    }
   }
 
   const dueChanges = await db.query<EmployeeChangeRow>(

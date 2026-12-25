@@ -572,6 +572,21 @@ CREATE TABLE IF NOT EXISTS budget_change_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_budget_logs_hotel_ym ON budget_change_logs(hotel_id, `year_month`);
 
+CREATE TABLE IF NOT EXISTS salary_recoveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  advance_id BIGINT NOT NULL,
+  employee_id BIGINT NOT NULL,
+  salary_month VARCHAR(7) NOT NULL,
+  amount DECIMAL(12, 2) NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+  created_by BIGINT NOT NULL,
+  created_at VARCHAR(32) NOT NULL,
+  repayment_no VARCHAR(32) NULL,
+  FOREIGN KEY (advance_id) REFERENCES cash_advances(id)
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_emp ON salary_recoveries(employee_id, salary_month, status);
+CREATE INDEX IF NOT EXISTS idx_recovery_adv ON salary_recoveries(advance_id, status);
+
 CREATE TABLE IF NOT EXISTS cash_advance_repayments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   advance_id INTEGER NOT NULL REFERENCES cash_advances(id),
