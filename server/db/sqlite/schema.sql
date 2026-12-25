@@ -918,6 +918,98 @@ CREATE INDEX IF NOT EXISTS idx_logs_biz_created ON approval_logs(biz_type, biz_i
 CREATE INDEX IF NOT EXISTS idx_reimb_app_status ON reimbursements(applicant_id, status);
 CREATE INDEX IF NOT EXISTS idx_payroll_emp_ym ON payroll_records(employee_id, `year_month`);
 
+CREATE TABLE IF NOT EXISTS stock_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hotel_id BIGINT NOT NULL,
+  sku VARCHAR(48) NOT NULL,
+  name VARCHAR(100) NOT NULL,
+  category VARCHAR(40) NOT NULL,
+  unit VARCHAR(16) NOT NULL,
+  minimum_qty INT NOT NULL,
+  quantity INT NOT NULL DEFAULT 0,
+  version_no INT NOT NULL DEFAULT 0,
+  UNIQUE(hotel_id, sku),
+  FOREIGN KEY (hotel_id) REFERENCES hotels(id)
+);
+
+CREATE TABLE IF NOT EXISTS purchase_orders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_no VARCHAR(40) NOT NULL UNIQUE,
+  hotel_id BIGINT NOT NULL,
+  supplier_id BIGINT NOT NULL,
+  applicant_id BIGINT NOT NULL,
+  status VARCHAR(24) NOT NULL,
+  purpose VARCHAR(500) NOT NULL,
+  quotes_json TEXT NOT NULL,
+  amount DECIMAL(14,2) NOT NULL,
+  payment_id BIGINT UNIQUE,
+  created_at VARCHAR(32) NOT NULL,
+  FOREIGN KEY (hotel_id) REFERENCES hotels(id),
+  FOREIGN KEY (supplier_id) REFERENCES suppliers(id),
+  FOREIGN KEY (applicant_id) REFERENCES users(id),
+  FOREIGN KEY (payment_id) REFERENCES vendor_payments(id)
+);
+
+CREATE TABLE IF NOT EXISTS purchase_lines (
+  order_id BIGINT NOT NULL,
+  item_id BIGINT NOT NULL,
+  unit_price DECIMAL(12,2) NOT NULL,
+  quantity INT NOT NULL,
+  received INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (order_id, item_id),
+  FOREIGN KEY (order_id) REFERENCES purchase_orders(id),
+  FOREIGN KEY (item_id) REFERENCES stock_items(id)
+);
+
+CREATE TABLE IF NOT EXISTS facility_cases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  case_no VARCHAR(40) NOT NULL UNIQUE,
+  hotel_id BIGINT NOT NULL,
+  kind VARCHAR(16) NOT NULL,
+  location_name VARCHAR(100) NOT NULL,
+  description VARCHAR(500) NOT NULL,
+  priority VARCHAR(12) NOT NULL,
+  reporter_id BIGINT NOT NULL,
+  assignee_id BIGINT,
+  due_date VARCHAR(10),
+  status VARCHAR(24) NOT NULL,
+  checklist_json TEXT NOT NULL,
+  inspection_id BIGINT UNIQUE,
+  repair_cost DECIMAL(12,2) NOT NULL DEFAULT 0,
+  created_at VARCHAR(32) NOT NULL,
+  updated_at VARCHAR(32) NOT NULL,
+  FOREIGN KEY (hotel_id) REFERENCES hotels(id),
+  FOREIGN KEY (reporter_id) REFERENCES users(id),
+  FOREIGN KEY (assignee_id) REFERENCES users(id),
+  FOREIGN KEY (inspection_id) REFERENCES facility_cases(id)
+);
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id BIGINT NOT NULL,
+  movement_type VARCHAR(20) NOT NULL,
+  delta_qty INT NOT NULL,
+  balance_qty INT NOT NULL,
+  reference_no VARCHAR(40),
+  remark VARCHAR(500) NOT NULL,
+  actor_id BIGINT NOT NULL,
+  created_at VARCHAR(32) NOT NULL,
+  FOREIGN KEY (item_id) REFERENCES stock_items(id),
+  FOREIGN KEY (actor_id) REFERENCES users(id)
+);
+
+CREATE TABLE IF NOT EXISTS operations_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hotel_id BIGINT NOT NULL,
+  reference_no VARCHAR(40) NOT NULL,
+  action_name VARCHAR(32) NOT NULL,
+  remark VARCHAR(500) NOT NULL,
+  actor_id BIGINT NOT NULL,
+  created_at VARCHAR(32) NOT NULL,
+  FOREIGN KEY (hotel_id) REFERENCES hotels(id),
+  FOREIGN KEY (actor_id) REFERENCES users(id)
+);
+
 CREATE TABLE IF NOT EXISTS hotel_closure_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   request_no TEXT NOT NULL UNIQUE,

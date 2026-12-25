@@ -19,6 +19,7 @@ import hrFlowsRouter from './routes/hrFlows';
 import leavesRouter from './routes/leaves';
 import masterDataRouter from './routes/masterData';
 import notificationsRouter from './routes/notifications';
+import operationsRouter from './routes/operations';
 import organizationRouter from './routes/organization';
 import pettyCashRouter from './routes/pettyCash';
 import payrollRouter from './routes/payroll';
@@ -97,6 +98,7 @@ export function createApp() {
   app.use('/api/master-data', masterDataRouter);
   app.use('/api/notifications', notificationsRouter);
   app.use('/api/dashboard', dashboardRouter);
+  app.use('/api/operations', operationsRouter);
   app.use('/api/organization', organizationRouter);
   app.use('/api/employees', employeesRouter);
   app.use('/api/hr-flows', hrFlowsRouter);

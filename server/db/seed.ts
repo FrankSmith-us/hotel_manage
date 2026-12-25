@@ -1,3 +1,4 @@
+import { seedOperations } from './seedOperations';
 import { serverRoot } from '../src/config/paths';
 import path from 'node:path';
 import bcrypt from 'bcryptjs';
@@ -38,6 +39,12 @@ export async function seedDatabase(db: DbAdapter, options: { reset?: boolean } =
 
   if (options.reset) {
     const tables = [
+      'operations_history',
+      'stock_movements',
+      'facility_cases',
+      'purchase_lines',
+      'purchase_orders',
+      'stock_items',
       'hotel_closure_requests',
       'vendor_payments',
       'suppliers',
@@ -94,6 +101,7 @@ export async function seedDatabase(db: DbAdapter, options: { reset?: boolean } =
       'cities',
       'regions',
     ];
+    await db.execute("UPDATE facility_cases SET inspection_id = NULL WHERE inspection_id IS NOT NULL");
     for (const t of tables) {
       await db.execute(`DELETE FROM ${t}`);
       if (db.dialect === 'mysql' && t !== 'master_data_sequences') {
@@ -896,6 +904,7 @@ export async function seedDatabase(db: DbAdapter, options: { reset?: boolean } =
     };
 
     // Assign region managers: EAST has dedicated region_east; NORTH, SOUTH, HQ are concurrently managed by GM
+    await seedOperations(tx, hotelIds['SH-JA'], userIds, ts);
     await tx.execute('UPDATE regions SET manager_user_id = ? WHERE id = ?', [userIds['region_east'], regionIds['EAST']]);
     await tx.execute('UPDATE regions SET manager_user_id = ? WHERE id IN (?, ?, ?)', [
       userIds['gm'],

@@ -2,6 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { Navigate, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Building2,
+  ShoppingCart,
+  Boxes,
+  ClipboardCheck,
+  Wrench,
   CalendarClock,
   CalendarOff,
   ChevronDown,
@@ -54,6 +58,15 @@ const NAV_GROUPS: NavGroup[] = [
         icon: <CreditCard className="w-4 h-4" />,
         roles: ['HQ_ADMIN', 'FINANCE', 'GENERAL_MANAGER', 'REGIONAL_MANAGER', 'STORE_MANAGER'],
       },
+    ],
+  },
+  {
+    label: '门店运营',
+    items: [
+      { to: '/purchases', label: '采购管理', icon: <ShoppingCart className="w-4 h-4" />, roles: ['HQ_ADMIN','GENERAL_MANAGER','REGIONAL_MANAGER','STORE_MANAGER','FINANCE'] },
+      { to: '/inventory', label: '库存管理', icon: <Boxes className="w-4 h-4" />, roles: ['HQ_ADMIN','GENERAL_MANAGER','REGIONAL_MANAGER','STORE_MANAGER','FINANCE'] },
+      { to: '/inspections', label: '门店巡检', icon: <ClipboardCheck className="w-4 h-4" /> },
+      { to: '/repairs', label: '工程维修', icon: <Wrench className="w-4 h-4" /> },
     ],
   },
   {

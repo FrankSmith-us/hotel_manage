@@ -5,7 +5,7 @@ import { getDb } from '../../db';
 import { AppError, asyncHandler, authenticate, canAccessHotel, getScopeFilter, requireRoles } from '../middleware/auth';
 import { assertSegregation } from '../config/businessRules';
 import { logApprovalAction } from '../services/auditService';
-import { replaceApprovalSteps, resolveApprovalRoute } from '../services/workflowEngine';
+import { canUserActOnStep, replaceApprovalSteps, resolveApprovalRoute } from '../services/workflowEngine';
 import { generateCode, nowIso, roundMoney } from '../utils/numbers';
 
 const router = Router();
@@ -124,6 +124,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const body = z
       .object({
+        purchase_id: z.number().int().positive().optional(),
         supplier_id: z.number().int().positive(),
         hotel_id: z.number().int().positive(),
         expense_month: z.string().regex(/^\d{4}-\d{2}$/),
@@ -158,6 +159,19 @@ router.post(
 
     const vpId = await db.transaction(async (tx) => {
       await requireOpenPeriod(tx, body.expense_month);
+      if (body.purchase_id) {
+        const po = await tx.queryOne<{ status: string; supplier_id: number; amount: number; payment_id: number | null }>(
+          `SELECT status, supplier_id, amount, payment_id FROM purchase_orders
+           WHERE id = ? AND hotel_id = ?${tx.forUpdateSuffix()}`, [body.purchase_id, body.hotel_id]
+        );
+        if (!po || po.status !== 'RECEIVED' || po.supplier_id !== body.supplier_id || Number(po.amount) !== amount) {
+          throw new AppError(409, '采购未收齐或付款信息与采购单不一致');
+        }
+        if (po.payment_id) {
+          const old = await tx.queryOne<{ status: string }>('SELECT status FROM vendor_payments WHERE id = ?', [po.payment_id]);
+          if (old?.status !== 'REJECTED') throw new AppError(409, '该采购单已发起付款');
+        }
+      }
       const ins = await tx.execute(
         `INSERT INTO vendor_payments (
           payment_no, supplier_id, hotel_id, expense_month, category, amount,
@@ -165,6 +179,9 @@ router.post(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_APPROVAL', 1, ?, ?)`,
         [paymentNo, body.supplier_id, body.hotel_id, body.expense_month, body.category, amount, body.invoice_no || null, body.description, req.user!.id, ts, ts]
       );
+      if (body.purchase_id) {
+        await tx.execute('UPDATE purchase_orders SET payment_id = ? WHERE id = ?', [ins.insertId, body.purchase_id]);
+      }
       await replaceApprovalSteps(tx, 'VENDOR_PAYMENT', ins.insertId, resolved.steps);
       await logApprovalAction(tx, {
         bizType: 'VENDOR_PAYMENT',
@@ -207,21 +224,22 @@ router.post(
 
       const step = await tx.queryOne<any>(
         `SELECT * FROM approval_steps
-         WHERE biz_type = 'VENDOR_PAYMENT' AND biz_id = ? AND step_order = ?`,
+         WHERE biz_type = 'VENDOR_PAYMENT' AND biz_id = ? AND step_order = ? AND status = 'PENDING'`,
         [id, row.current_step]
       );
-      if (!step) throw new AppError(409, '未找到当前审批节点');
+      if (!step) throw new AppError(409, '未找到当前待审批节点');
 
-      const canAct =
-        req.user!.role === 'HQ_ADMIN' ||
-        step.approver_id === req.user!.id ||
-        step.approver_role === req.user!.role;
+      const canAct = await canUserActOnStep(tx, req.user!, step.approver_role, Number(row.hotel_id), Number(row.applicant_id), {
+        approverUserId: step.approver_user_id,
+        bizType: 'VENDOR_PAYMENT',
+      });
       if (!canAct) throw new AppError(403, '当前节点无权审批');
 
-      await tx.execute(
-        `UPDATE approval_steps SET status = ?, acted_by = ?, acted_at = ?, comment = ? WHERE id = ?`,
+      const stepUpd = await tx.execute(
+        `UPDATE approval_steps SET status = ?, acted_by = ?, acted_at = ?, comment = ? WHERE id = ? AND status = 'PENDING'`,
         [action === 'APPROVE' ? 'APPROVED' : 'REJECTED', req.user!.id, ts, comment || null, step.id]
       );
+      if (stepUpd.affectedRows !== 1) throw new AppError(409, '审批节点状态已变化，请刷新后重试');
 
       if (action === 'REJECT') {
         const upd = await tx.execute(
@@ -229,12 +247,17 @@ router.post(
           [ts, id]
         );
         if (upd.affectedRows !== 1) throw new AppError(409, '单据状态已变化，请刷新后重试');
+        await tx.execute(
+          `UPDATE approval_steps SET status = 'CANCELLED' WHERE biz_type = 'VENDOR_PAYMENT' AND biz_id = ? AND status = 'WAITING'`,
+          [id]
+        );
       } else {
         const nextStep = await tx.queryOne<any>(
           `SELECT * FROM approval_steps WHERE biz_type = 'VENDOR_PAYMENT' AND biz_id = ? AND step_order = ?`,
           [id, Number(row.current_step) + 1]
         );
         if (nextStep) {
+          await tx.execute(`UPDATE approval_steps SET status = 'PENDING' WHERE id = ? AND status = 'WAITING'`, [nextStep.id]);
           const upd = await tx.execute(
             `UPDATE vendor_payments SET current_step = ?, updated_at = ? WHERE id = ? AND status = 'PENDING_APPROVAL'`,
             [Number(row.current_step) + 1, ts, id]

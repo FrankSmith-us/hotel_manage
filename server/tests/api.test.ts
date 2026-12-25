@@ -168,6 +168,7 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       'reimbursements', 'schedule_publications', 'shift_definitions', 'shift_schedules',
       'shift_swap_requests', 'store_budgets', 'suppliers', 'users',
       'vendor_payments', 'salary_recoveries', 'finance_periods',
+      'stock_items', 'stock_movements', 'purchase_orders', 'purchase_lines', 'facility_cases', 'operations_history',
     ];
     for (const table of coreTables) assert.ok(mysqlTables.includes(table), table);
     assert.deepEqual(mysqlTables, sqliteTables);
@@ -3233,6 +3234,119 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
       body: { hotel_id: 2, category: 'UTILITY', from_month: '2027-01', to_month: '2027-02', amount: 10000, reason: '超额结转' },
     });
     assert.equal(trFail.status, 400);
+  });
+
+  it('Operations: supplier comparison, partial receipt, stock audit and linked vendor approval', async () => {
+    const manager = await loginAs('mgr_sh');
+    const region = await loginAs('region_east');
+    const finance = await loginAs('finance');
+    const staff = await loginAs('staff_sh');
+    const create = async (code: string) => {
+      const s = await req('POST', '/api/vendor-payments/suppliers', {
+        token: manager, body: { code, name: code + ' 物资', bank_name: '测试银行', bank_account: '00000000' },
+      });
+      assert.equal(s.status, 201, s.text);
+      return s.data.supplier.id;
+    };
+    const post = (path: string, body: object, token = manager) => req('POST', '/api/operations/2/' + path, { token, body });
+    const view = async () => (await req('GET', '/api/operations/2', { token: manager })).data;
+    const supplier = await create('TEST-PO-01');
+    const other = await create('TEST-PO-02');
+    assert.equal((await req('GET', '/api/operations/3', { token: manager })).status, 403);
+    const input = { name: '毛巾', sku: 'TOWEL', unit: '条', category: '布草', opening: 0, minimum: 5 };
+    assert.equal((await post('items', input, staff)).status, 403);
+    const item = (await post('items', input)).data.id;
+    assert.ok(item);
+    assert.equal((await post('items', input)).status, 409);
+    const item2 = (await post('items', { ...input, sku: 'ROBE', name: '浴袍' })).data.id;
+    const created = await post('orders', {
+      supplier, purpose: '客房补货', quotes: [{ supplier: other, amount: 190 }],
+      lines: [{ item, quantity: 10, price: 8.55 }, { item: item2, quantity: 2, price: 50 }],
+    });
+    assert.equal(created.status, 200, created.text);
+    const order = created.data.id;
+    const pay = (amount: number) => req('POST', '/api/vendor-payments', { token: manager, body: {
+      purchase_id: order, supplier_id: supplier, hotel_id: 2, expense_month: currentYearMonth(),
+      category: 'LINEN_SUPPLIES', amount, invoice_no: 'TEST-PO', description: '采购结算',
+    } });
+    const decision = { order, action: 'APPROVE', note: '核准' };
+    assert.equal((await post('order-action', decision)).status, 403);
+    assert.equal((await post('order-action', decision, region)).status, 200);
+    const receive = (received: number, quantity: number, second: number) => post('order-action', {
+      order, action: 'RECEIVE', note: '验收', lines: [{ item, received, quantity },
+        ...(second ? [{ item: item2, received: 0, quantity: second }] : [])],
+    });
+    assert.equal((await receive(0, 4, 3)).status, 409);
+    const balance = async () => (await view()).items.find((i: any) => i.id === item);
+    assert.equal((await balance()).quantity, 0);
+    assert.equal((await receive(0, 4, 0)).status, 200);
+    assert.equal((await receive(0, 4, 0)).status, 409);
+    assert.equal((await pay(185.5)).status, 409);
+    assert.equal((await receive(4, 6, 2)).status, 200);
+    assert.equal((await receive(4, 6, 2)).status, 409);
+    assert.equal((await pay(200)).status, 409);
+    const payment = await pay(185.5);
+    assert.equal(payment.status, 201, payment.text);
+    assert.equal((await pay(185.5)).status, 409);
+    const paymentPath = '/api/vendor-payments/' + payment.data.payment.id;
+    for (const token of [region, finance]) {
+      const list = await req('GET', '/api/operations/2', { token });
+      assert.equal(list.data.orders.find((o: any) => o.id === order).canReview, true);
+      assert.equal((await req('POST', paymentPath + '/action', { token, body: { action:'APPROVE' } })).status, 200);
+    }
+    assert.equal((await req('POST', paymentPath + '/pay', { token: finance, body: { pay_reference: 'TEST-OPS' } })).status, 200);
+    assert.equal((await view()).orders.find((o: any) => o.id === order).payment_status, 'PAID');
+    const adjust = async (type: string, quantity: number, version?: number) => post('movements', {
+      item, type, quantity, note: '测试', version: version ?? (await balance()).version_no,
+    });
+    const old = await balance();
+    assert.equal(old.quantity, 10);
+    assert.equal((await adjust('ISSUE', 11)).status, 409);
+    assert.equal((await adjust('ISSUE', 3)).status, 200);
+    assert.equal((await adjust('COUNT', 0, old.version_no)).status, 409);
+    assert.equal((await adjust('RETURN', 1)).status, 200);
+    assert.equal((await adjust('LOSS', 2)).status, 200);
+    assert.equal((await balance()).quantity, 6);
+    assert.equal((await adjust('COUNT', 5)).status, 200);
+    assert.equal((await balance()).quantity, 5);
+    assert.equal((await req('GET', '/api/operations/2', { token: staff })).data.orders.length, 0);
+  });
+
+  it('Operations: failed inspection, repair, material use, rework and independent review', async () => {
+    const manager = await loginAs('mgr_sh');
+    const engineer = await loginAs('staff_sh_eng');
+    const tech = await getDb().queryOne<{ id: number }>("SELECT id FROM users WHERE username = 'staff_sh_eng'");
+    const post = (path: string, body: object, token = manager) => req('POST', '/api/operations/2/' + path, { token, body });
+    const view = async () => (await req('GET', '/api/operations/2', { token: manager })).data;
+    const item = (await post('items', { name:'灯泡', sku:'LAMP', category:'工程', unit:'个', minimum:2, opening:5 })).data.id;
+    const body = { location:'601', description:'床头灯损坏', priority:'URGENT', due:todayStr(), assignee:tech!.id,
+      checks:[{ label:'照明', pass:false }] };
+    const inspected = await post('inspections', body);
+    assert.equal(inspected.status, 200, inspected.text);
+    const inspection = inspected.data.id;
+    const act = (caseId: number, action: string, token = manager, extra = {}) =>
+      post('case-action', { caseId, action, note:'处理记录', ...extra }, token);
+    assert.equal((await act(inspection, 'REPAIR')).status, 200);
+    assert.equal((await act(inspection, 'REPAIR')).status, 409);
+    assert.equal((await act(inspection, 'FINISH', engineer)).status, 409);
+    const repair = (await view()).cases.find((c: any) => c.inspection_id === inspection).id;
+    assert.equal((await act(repair, 'ASSIGN', manager, {assignee:tech!.id, due:todayStr()})).status, 200);
+    assert.equal((await act(repair, 'START')).status, 403);
+    assert.equal((await act(repair, 'START', engineer)).status, 200);
+    const version = (await view()).items.find((i:any) => i.id === item).version_no;
+    assert.equal((await act(repair, 'MATERIAL', engineer, { item, version, quantity:1 })).status, 200);
+    assert.equal((await act(repair, 'MATERIAL', engineer, { item, version, quantity:1 })).status, 409);
+    assert.equal((await view()).items.find((i:any) => i.id === item).quantity, 4);
+    assert.equal((await act(repair, 'FINISH', engineer, {cost:15})).status, 200);
+    assert.equal((await act(repair, 'ACCEPT', engineer)).status, 403);
+    assert.equal((await act(repair, 'REWORK')).status, 200);
+    assert.equal((await act(repair, 'FINISH', engineer, {cost:20})).status, 200);
+    assert.equal((await act(repair, 'ACCEPT')).status, 200);
+    assert.equal((await act(inspection, 'FINISH', engineer)).status, 200);
+    assert.equal((await act(inspection, 'ACCEPT')).status, 200);
+    assert.equal((await view()).cases.find((c:any) => c.id === inspection).status, 'CLOSED');
+    const separate = await post('repairs', body, engineer);
+    assert.equal((await act(separate.data.id, 'CANCEL', engineer)).status, 200);
   });
 
   it('T3-04: suppliers and vendor payment approval + payout lifecycle', async () => {

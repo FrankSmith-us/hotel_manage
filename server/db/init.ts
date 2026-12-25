@@ -13,7 +13,16 @@ export async function initSchema(db: DbAdapter): Promise<void> {
     db.dialect === 'mysql'
       ? path.resolve(serverRoot, 'db/mysql/schema.sql')
       : path.resolve(serverRoot, 'db/sqlite/schema.sql');
-  const sql = fs.readFileSync(schemaFile, 'utf8');
+  let sql = fs.readFileSync(schemaFile, 'utf8');
+  if (db.dialect === 'mysql') {
+    // A duplicate standalone index would abort the script before later modules are installed.
+    const indexes = await db.query<{ tbl: string; idx: string }>(
+      'SELECT DISTINCT TABLE_NAME AS tbl, INDEX_NAME AS idx FROM information_schema.statistics WHERE TABLE_SCHEMA = DATABASE()'
+    );
+    const existing = new Set(indexes.map(i => i.tbl + '.' + i.idx));
+    sql = sql.replace(/^CREATE INDEX (\w+) ON (\w+)\([^;]+\);/gm,
+      (ddl, index, table) => existing.has(table + '.' + index) ? '' : ddl);
+  }
   await db.execScript(sql);
 
   // Idempotent column migration for existing databases
