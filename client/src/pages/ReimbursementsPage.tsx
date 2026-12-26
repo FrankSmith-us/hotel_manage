@@ -336,7 +336,7 @@ export function ReimbursementsPage() {
       setDetail(data);
       setComment('');
       setReturnToStep(0);
-      setPayRef(`TXN-${Date.now().toString().slice(-8)}`);
+      setPayRef('');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '加载详情失败', 'error');
     }
@@ -509,7 +509,7 @@ export function ReimbursementsPage() {
   const handleDirectPayout = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!detail) return;
-    if (payRef.trim().length < 2) {
+    if (Number(detail.claim.net_pay_amount) > 0 && payRef.trim().length < 2) {
       showToast('请填写打款流水号', 'error');
       return;
     }
@@ -520,7 +520,7 @@ export function ReimbursementsPage() {
         body: JSON.stringify({
           reimbursement_ids: [detail.claim.id],
           payment_channel: payChannel,
-          payment_ref: payRef.trim(),
+          payment_ref: payRef.trim() || undefined,
         }),
       });
       showToast('财务付款核销完成');
@@ -1465,6 +1465,9 @@ export function ReimbursementsPage() {
                       总经理已审批通过，请财务登记付款核销（本次实付：{formatMoney(detail.claim.net_pay_amount)}）
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {Number(detail.claim.net_pay_amount) === 0 ? (
+                        <span className="text-xs sm:col-span-2">借款全额冲销，无需打款</span>
+                      ) : <>
                       <select
                         value={payChannel}
                         onChange={(e) => setPayChannel(e.target.value)}
@@ -1478,17 +1481,19 @@ export function ReimbursementsPage() {
                       <input
                         type="text"
                         value={payRef}
+                        minLength={2} maxLength={64}
                         onChange={(e) => setPayRef(e.target.value)}
                         placeholder="输入打款流水号"
                         className="px-3 py-2 rounded-xl border border-teal-200 bg-white text-xs font-mono"
                         required
                       />
+                      </> }
                       <button
                         type="submit"
                         disabled={acting}
                         className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold"
                       >
-                        {acting ? '付款中...' : '财务确认付款'}
+                        {acting ? '核销中...' : '财务确认核销'}
                       </button>
                     </div>
                   </form>

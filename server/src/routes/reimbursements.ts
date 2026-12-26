@@ -1412,7 +1412,7 @@ router.post(
       .object({
         reimbursement_ids: z.array(z.number().int().positive()).min(1, '请选择至少一条待打款报销单'),
         payment_channel: z.enum(['BANK_TRANSFER', 'ALIPAY_CORP', 'WECHAT_CORP', 'CASH']).default('BANK_TRANSFER'),
-        payment_ref: z.string().trim().min(2, '请填写打款流水号'),
+        payment_ref: z.string().trim().max(64).optional(),
       })
       .parse(req.body);
 
@@ -1447,18 +1447,26 @@ router.post(
           throw new AppError(400, `报销单 ${claimId} 当前状态不是待打款(APPROVED)`);
         }
 
+        const offsetOnly = Number(claim.net_pay_amount) === 0;
+        if (offsetOnly && (!claim.cash_advance_id || Number(claim.offset_amount) <= 0)) {
+          throw new AppError(400, '零实付报销单缺少借款冲销信息');
+        }
+        if (!offsetOnly && (body.payment_ref?.length ?? 0) < 2) {
+          throw new AppError(400, '请填写打款流水号');
+        }
+
         const payUpd = await tx.execute(
           `UPDATE reimbursements
            SET status = 'PAID', payment_channel = ?, payment_ref = ?, paid_by = ?, paid_at = ?, updated_at = ?
            WHERE id = ? AND status = 'APPROVED'`,
-          [body.payment_channel, body.payment_ref, req.user!.id, ts, ts, claimId]
+          [offsetOnly ? null : body.payment_channel, offsetOnly ? null : body.payment_ref!, req.user!.id, ts, ts, claimId]
         );
         if (payUpd.affectedRows !== 1) {
           throw new AppError(409, `报销单 ${claimId} 状态已变更，请刷新后重试`);
         }
 
         // Save or update payee account in payee_accounts once Finance completes payout
-        if (claim.payee_account && claim.payee_bank && claim.payee_name) {
+        if (!offsetOnly && claim.payee_account && claim.payee_bank && claim.payee_name) {
           const pType = claim.payment_type || 'PERSONAL';
           const existingPayee = await tx.queryOne<{ id: number; paid_count: number }>(
             'SELECT id, paid_count FROM payee_accounts WHERE payment_type = ? AND account_number = ?',
@@ -1542,7 +1550,7 @@ router.post(
           bizId: claimId,
           action: 'PAY',
           actor: req.user!,
-          comment: `财务打款完成（${body.payment_channel}，流水号 ${body.payment_ref}），实付 ¥${Number(
+          comment: offsetOnly ? '借款全额冲销，实付 ¥0.00，无需打款' : `财务打款完成（${body.payment_channel}，流水号 ${body.payment_ref}），实付 ¥${Number(
             claim.net_pay_amount
           ).toFixed(2)}`,
         });
@@ -1564,14 +1572,15 @@ router.post(
     const ts = nowIso();
 
     await db.transaction(async (tx) => {
-      const claim = await tx.queryOne<{ id: number; status: string; payment_attempts: number }>(
-        `SELECT id, status, payment_attempts FROM reimbursements WHERE id = ?${tx.forUpdateSuffix()}`,
+      const claim = await tx.queryOne<{ id: number; status: string; net_pay_amount: number; payment_attempts: number }>(
+        `SELECT id, status, net_pay_amount, payment_attempts FROM reimbursements WHERE id = ?${tx.forUpdateSuffix()}`,
         [id]
       );
       if (!claim) throw new AppError(404, '报销单不存在');
       if (claim.status !== 'APPROVED') {
         throw new AppError(400, '仅待打款(APPROVED)状态的报销单可登记付款失败');
       }
+      if (Number(claim.net_pay_amount) === 0) throw new AppError(400, '全额冲销无需打款');
       const upd = await tx.execute(
         `UPDATE reimbursements
          SET status = 'PAYMENT_FAILED', payment_fail_reason = ?, payment_attempts = ?, updated_at = ?

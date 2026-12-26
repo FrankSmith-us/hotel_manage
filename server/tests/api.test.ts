@@ -358,16 +358,49 @@ describe('YueQi Hotel Ops API Integration Suite', () => {
     assert.equal(gmApprove.status, 200);
     assert.equal(gmApprove.data.claim.status, 'APPROVED');
 
+    const db = getDb();
+    const advance = await db.execute(
+      `INSERT INTO cash_advances (advance_no, applicant_id, hotel_id, amount, purpose, expected_settle_date,
+       status, disbursed_at, created_at, updated_at)
+       VALUES ('OFFSET-ONLY', 1, 2, 20, '冲销测试', ?, 'DISBURSED', ?, ?, ?)`,
+      [todayStr(), nowIso(), nowIso(), nowIso()]
+    );
+    const offsetIds = [];
+    for (const n of [1, 2]) {
+      const row = await db.execute(
+        `INSERT INTO reimbursements (claim_no, title, applicant_id, hotel_id, expense_month, total_amount,
+         cash_advance_id, offset_amount, net_pay_amount, status, payee_name, payee_bank, payee_account, created_at, updated_at)
+         VALUES (?, '全额冲销', 1, 2, ?, 10, ?, 10, 0, 'APPROVED', '测试', '银行', 'OFFSET-ONLY', ?, ?)`,
+        ['OFFSET-' + n, ym, advance.insertId, nowIso(), nowIso()]
+      );
+      offsetIds.push(row.insertId);
+    }
+    assert.equal((await req('POST', `/api/reimbursements/${offsetIds[0]}/payment-failed`, {
+      token: financeToken, body: { reason: '退票' },
+    })).status, 400);
+    const settle = (ids: number[]) => req('POST', '/api/reimbursements/payout', {
+      token: financeToken, body: { reimbursement_ids: ids },
+    });
+    assert.equal((await settle([offsetIds[0]])).status, 200);
+    assert.equal((await settle([offsetIds[1], claimId])).status, 400);
+
     // 7. Finance batch payout -> claim PAID & advance SETTLED
     const payoutRes = await req('POST', '/api/reimbursements/payout', {
       token: financeToken,
       body: {
-        reimbursement_ids: [claimId],
+        reimbursement_ids: [offsetIds[1], claimId],
         payment_channel: 'BANK_TRANSFER',
         payment_ref: 'TXN-TEST-888',
       },
     });
     assert.equal(payoutRes.status, 200);
+    const rows = await db.query<{ status: string; payment_ref: string | null; payment_channel: string | null }>(
+      'SELECT status, payment_ref, payment_channel FROM reimbursements WHERE cash_advance_id = ?', [advance.insertId]
+    );
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every(r => r.status === 'PAID' && r.payment_ref === null && r.payment_channel === null));
+    assert.ok(!(await db.queryOne("SELECT id FROM payee_accounts WHERE account_number = 'OFFSET-ONLY'")));
+    assert.ok(await db.queryOne("SELECT id FROM cash_advances WHERE id = ? AND status = 'SETTLED'", [advance.insertId]));
 
     const detail = await req('GET', `/api/reimbursements/${claimId}`, { token: financeToken });
     assert.equal(detail.data.claim.status, 'PAID');

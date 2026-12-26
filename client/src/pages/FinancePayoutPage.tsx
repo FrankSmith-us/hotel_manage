@@ -119,6 +119,8 @@ export function FinancePayoutPage() {
     loadData();
   }, [loadData, user?.id]);
 
+  const needsPayment = queue.some(q => selectedIds.includes(q.id) && Number(q.net_pay_amount) > 0);
+
   const handleBatchPayout = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -127,10 +129,10 @@ export function FinancePayoutPage() {
         body: JSON.stringify({
           reimbursement_ids: selectedIds,
           payment_channel: channel,
-          payment_ref: paymentRef,
+          payment_ref: needsPayment ? paymentRef : undefined,
         }),
       });
-      showToast(`已成功核销打款 ${selectedIds.length} 笔报销单`);
+      showToast(`已成功核销 ${selectedIds.length} 笔报销单`);
       setPayoutOpen(false);
       await loadData();
     } catch (err) {
@@ -240,7 +242,7 @@ export function FinancePayoutPage() {
             <button
               disabled={selectedIds.length === 0}
               onClick={() => {
-                setPaymentRef(`TXN-${Date.now().toString().slice(-8)}`);
+                setPaymentRef('');
                 setPayoutOpen(true);
               }}
               className="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold disabled:opacity-40 flex items-center gap-1.5"
@@ -294,7 +296,7 @@ export function FinancePayoutPage() {
                       <td className="px-4 py-3">
                         <div className="font-semibold text-stone-900">{q.title}</div>
                         <div className="text-xs text-stone-400 font-mono">{q.claim_no}</div>
-                        <button className="mt-1 text-xs text-red-700" onClick={async () => {
+                        {Number(q.net_pay_amount) > 0 && <button className="mt-1 text-xs text-red-700" onClick={async () => {
                           const reason = window.prompt('请输入付款失败或退票原因，提交后由申请人更正账户');
                           if (!reason?.trim()) return;
                           try {
@@ -305,7 +307,7 @@ export function FinancePayoutPage() {
                             await loadData();
                             showToast('已登记付款失败');
                           } catch (err) { showToast(err instanceof Error ? err.message : '登记失败', 'error'); }
-                        }}>登记付款失败</button>
+                        }}>登记付款失败</button>}
                       </td>
                       <td className="px-4 py-3">
                         <div>{q.hotel_name}</div>
@@ -480,8 +482,9 @@ export function FinancePayoutPage() {
       <Modal open={payoutOpen} onClose={() => setPayoutOpen(false)} title="登记财务打款核销">
         <form onSubmit={handleBatchPayout} className="space-y-4">
           <div className="text-xs text-stone-600">
-            确认对选中的 <strong>{selectedIds.length}</strong> 笔报销单完成打款？如关联了备用金冲销，系统将自动扣减借款余额。
+            确认对选中的 <strong>{selectedIds.length}</strong> 笔报销单完成核销？借款全额冲销的单据无需打款，不记录流水。
           </div>
+          {needsPayment && <fieldset className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-stone-700 mb-1">打款渠道</label>
             <select
@@ -500,11 +503,13 @@ export function FinancePayoutPage() {
             <input
               type="text"
               value={paymentRef}
+              minLength={2} maxLength={64}
               onChange={(e) => setPaymentRef(e.target.value)}
               className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm font-mono"
               required
             />
           </div>
+          </fieldset>}
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -514,7 +519,7 @@ export function FinancePayoutPage() {
               取消
             </button>
             <button type="submit" className="px-5 py-2 rounded-xl bg-brand-600 text-white text-sm font-semibold">
-              确认打款
+              确认核销
             </button>
           </div>
         </form>
